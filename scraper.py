@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from typing import Dict, List, Optional
 from urllib.parse import quote_plus, urlparse
@@ -23,7 +24,6 @@ def limpar_preco(valor_str: str) -> Optional[float]:
     if not valor_str:
         return None
     texto = str(valor_str).strip()
-    # Procura padrão brasileiro (1.234,56) ou internacional (1234.56)
     match_br = re.search(r"(\d{1,3}(?:\.\d{3})+,\d{2}|\d+,\d{2})", texto)
     if match_br:
         num = match_br.group(1).replace(".", "").replace(",", ".")
@@ -86,9 +86,9 @@ def _extrair_preco_meta(soup: BeautifulSoup) -> Optional[float]:
 
 def _extrair_preco_seletores(soup: BeautifulSoup) -> Optional[float]:
     seletores = [
-        ".andes-money-amount__fraction",  # Mercado Livre
-        ".a-price .a-offscreen",          # Amazon
-        "[data-testid='price-value']",    # Magalu / varejo moderno
+        ".andes-money-amount__fraction",
+        ".a-price .a-offscreen",
+        "[data-testid='price-value']",
         "[itemprop='price']",
         ".price",
         ".preco",
@@ -131,7 +131,6 @@ def buscar_preco_url(url: str) -> Dict:
     )
 
     if preco is None:
-        # Fallback: primeira ocorrência clara de R$ no texto visível
         texto = soup.get_text(" ", strip=True)
         match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
         if match:
@@ -158,99 +157,196 @@ def buscar_preco_url(url: str) -> Dict:
     }
 
 
-def buscar_precos_web(termo: str, max_resultados: int = 8) -> Dict:
+def _buscar_via_serper(termo: str, api_key: str, max_resultados: int) -> List[Dict]:
+    """Consulta o Google Shopping oficial via Serper.dev (2.500 buscas grátis)."""
+    url = "https://google.serper.dev/shopping"
+    payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
+    headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
+    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    resultados: List[Dict] = []
+    for item in data.get("shopping", [])[:max_resultados]:
+        preco_val = limpar_preco(str(item.get("price", "")))
+        link = item.get("link") or ""
+        if preco_val and link:
+            resultados.append(
+                {
+                    "titulo": str(item.get("title", termo))[:90],
+                    "preco": preco_val,
+                    "loja": item.get("source") or urlparse(link).netloc.replace("www.", ""),
+                    "url": link,
+                    "fonte": "Google Shopping (Serper)",
+                }
+            )
+    return resultados
+
+
+def _buscar_via_serpapi(termo: str, api_key: str, max_resultados: int) -> List[Dict]:
+    """Consulta o Google Shopping via SerpApi (250 buscas grátis/mês)."""
+    params = {
+        "engine": "google_shopping",
+        "q": termo,
+        "gl": "br",
+        "hl": "pt",
+        "api_key": api_key.strip(),
+    }
+    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    resultados: List[Dict] = []
+    for item in data.get("shopping_results", [])[:max_resultados]:
+        preco_val = item.get("extracted_price") or limpar_preco(str(item.get("price", "")))
+        link = item.get("product_link") or item.get("link") or ""
+        if preco_val and link:
+            resultados.append(
+                {
+                    "titulo": str(item.get("title", termo))[:90],
+                    "preco": round(float(preco_val), 2),
+                    "loja": item.get("source") or "Google Shopping",
+                    "url": link,
+                    "fonte": "Google Shopping (SerpApi)",
+                }
+            )
+    return resultados
+
+
+def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]:
+    """Fallback direto na busca HTML do Mercado Livre Brasil."""
+    slug = quote_plus(termo).replace("+", "-")
+    url = f"https://lista.mercadolivre.com.br/{slug}"
+    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    if resp.status_code != 200:
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    resultados: List[Dict] = []
+    cards = soup.select("li.ui-search-layout__item, div.poly-card")
+    for card in cards:
+        titulo_el = card.select_one("h2, a.poly-component__title, .ui-search-item__title")
+        link_el = card.select_one("a[href]")
+        preco_el = card.select_one(".andes-money-amount__fraction")
+        if not (titulo_el and link_el and preco_el):
+            continue
+        centavos_el = card.select_one(".andes-money-amount__cents")
+        preco_txt = preco_el.get_text(strip=True).replace(".", "")
+        if centavos_el:
+            preco_txt = f"{preco_txt},{centavos_el.get_text(strip=True)}"
+        else:
+            preco_txt = f"{preco_txt},00"
+        preco_val = limpar_preco(preco_txt)
+        if preco_val:
+            resultados.append(
+                {
+                    "titulo": titulo_el.get_text(strip=True)[:90],
+                    "preco": preco_val,
+                    "loja": "Mercado Livre",
+                    "url": link_el["href"],
+                    "fonte": "Mercado Livre",
+                }
+            )
+        if len(resultados) >= max_resultados:
+            break
+    return resultados
+
+
+def _buscar_via_buscape_html(termo: str, max_resultados: int) -> List[Dict]:
+    """Fallback direto no comparador Buscapé."""
+    url = f"https://www.buscape.com.br/search?q={quote_plus(termo)}"
+    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    if resp.status_code != 200:
+        return []
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    resultados: List[Dict] = []
+    for card in soup.select("[data-testid='product-card'], div.ProductCard_ProductCard__"):
+        texto = card.get_text(" ", strip=True)
+        preco_match = re.search(r"R\$\s*\d{1,3}(?:\.\d{3})*,\d{2}", texto)
+        titulo_el = card.select_one("h2, [data-testid='product-card::name']")
+        link_el = card.find("a", href=True)
+        if not (preco_match and link_el):
+            continue
+        preco_val = limpar_preco(preco_match.group(0))
+        href = link_el["href"]
+        if href.startswith("/"):
+            href = "https://www.buscape.com.br" + href
+        if preco_val:
+            resultados.append(
+                {
+                    "titulo": (titulo_el.get_text(strip=True) if titulo_el else termo)[:90],
+                    "preco": preco_val,
+                    "loja": "Buscapé",
+                    "url": href,
+                    "fonte": "Buscapé",
+                }
+            )
+        if len(resultados) >= max_resultados:
+            break
+    return resultados
+
+
+def buscar_precos_web(
+    termo: str,
+    max_resultados: int = 8,
+    serper_api_key: Optional[str] = None,
+    serpapi_key: Optional[str] = None,
+) -> Dict:
     """
-    Realiza uma busca ao vivo por preços do produto na web (via Google Shopping/Search
-    ou DuckDuckGo HTML como fallback) extraindo títulos, preços em R$ e links.
+    Realiza busca ao vivo por preços do produto:
+    1) Usa Serper.dev ou SerpApi (Google Shopping oficial) se houver chave configurada.
+    2) Caso contrário, tenta busca direta em comparadores/lojas (Mercado Livre e Buscapé).
     """
     termo = termo.strip()
     if not termo:
         return {"sucesso": False, "resultados": [], "erro": "Informe um termo de busca."}
 
+    serper_key = serper_api_key or os.getenv("SERPER_API_KEY")
+    serp_key = serpapi_key or os.getenv("SERPAPI_KEY")
+
     resultados: List[Dict] = []
 
-    # 1. Tentativa via Google Search (tbm=shop para Google Shopping)
-    google_url = f"https://www.google.com/search?q={quote_plus(termo)}&tbm=shop&hl=pt-BR&gl=br"
-    try:
-        resp = requests.get(google_url, headers=HEADERS, timeout=TIMEOUT)
-        if resp.status_code == 200 and "unusual traffic" not in resp.text.lower():
-            soup = BeautifulSoup(resp.text, "html.parser")
-            # Seletores comuns em respostas HTML do Google Shopping
-            cards = soup.select("div.sh-dgr__content, div.sh-dlr__list-result, div.KZmu8e")
-            for card in cards:
-                texto_card = card.get_text(" ", strip=True)
-                preco_match = re.search(r"R\$\s*\d{1,3}(?:\.\d{3})*,\d{2}", texto_card)
-                if not preco_match:
-                    continue
-                preco_val = limpar_preco(preco_match.group(0))
-                titulo_el = card.select_one("h3, h4, .tAxDx")
-                link_el = card.find("a", href=True)
-                titulo = titulo_el.get_text(strip=True) if titulo_el else termo
-                link = link_el["href"] if link_el else google_url
-                if link.startswith("/url?q="):
-                    link = link.split("/url?q=")[1].split("&")[0]
-                elif link.startswith("/"):
-                    link = "https://www.google.com" + link
-
-                if preco_val:
-                    resultados.append(
-                        {
-                            "titulo": titulo[:90],
-                            "preco": preco_val,
-                            "loja": urlparse(link).netloc.replace("www.", "") or "Google Shopping",
-                            "url": link,
-                            "fonte": "Google Shopping",
-                        }
-                    )
-                if len(resultados) >= max_resultados:
-                    break
-    except requests.RequestException:
-        pass
-
-    # 2. Fallback via DuckDuckGo HTML (útil quando o Google exige CAPTCHA)
-    if not resultados:
-        ddg_url = f"https://html.duckduckgo.com/html/?q={quote_plus(termo + ' preço R$')}"
+    if serper_key:
         try:
-            resp = requests.get(ddg_url, headers=HEADERS, timeout=TIMEOUT)
-            if resp.status_code == 200:
-                soup = BeautifulSoup(resp.text, "html.parser")
-                for item in soup.select(".result"):
-                    titulo_el = item.select_one(".result__a")
-                    snippet_el = item.select_one(".result__snippet")
-                    if not titulo_el:
-                        continue
-                    texto_bloco = f"{titulo_el.get_text(' ', strip=True)} {snippet_el.get_text(' ', strip=True) if snippet_el else ''}"
-                    preco_match = re.search(r"R\$\s*\d{1,3}(?:\.\d{3})*,\d{2}", texto_bloco)
-                    preco_val = limpar_preco(preco_match.group(0)) if preco_match else None
-                    link = titulo_el.get("href", "")
-                    if preco_val and link:
-                        resultados.append(
-                            {
-                                "titulo": titulo_el.get_text(strip=True)[:90],
-                                "preco": preco_val,
-                                "loja": urlparse(link).netloc.replace("www.", ""),
-                                "url": link,
-                                "fonte": "Busca Web",
-                            }
-                        )
-                    if len(resultados) >= max_resultados:
-                        break
+            resultados = _buscar_via_serper(termo, serper_key, max_resultados)
         except requests.RequestException as exc:
             return {
                 "sucesso": False,
                 "resultados": [],
-                "erro": f"Não foi possível consultar os buscadores no momento: {exc}",
+                "erro": f"Erro ao consultar Serper.dev: {exc}",
             }
+
+    if not resultados and serp_key:
+        try:
+            resultados = _buscar_via_serpapi(termo, serp_key, max_resultados)
+        except requests.RequestException as exc:
+            return {
+                "sucesso": False,
+                "resultados": [],
+                "erro": f"Erro ao consultar SerpApi: {exc}",
+            }
+
+    if not resultados:
+        for fn in (_buscar_via_mercadolivre_html, _buscar_via_buscape_html):
+            try:
+                resultados.extend(fn(termo, max_resultados))
+            except requests.RequestException:
+                continue
+            if len(resultados) >= max_resultados:
+                break
 
     if not resultados:
         return {
             "sucesso": False,
             "resultados": [],
             "erro": (
-                "Nenhum preço retornado diretamente pelo buscador (o Google pode ter bloqueado "
-                "temporariamente requisições automatizadas). Você ainda pode colar a URL direta da loja na aba lateral."
+                "Os servidores na nuvem (como o Streamlit Cloud) costumam ser bloqueados por "
+                "buscadores sem chave de API. Para liberar o Google Shopping ao vivo de forma "
+                "gratuita (2.500 buscas sem cartão), crie uma chave em serper.dev e cole no "
+                "campo 'Configurar chave do Google Shopping' logo acima."
             ),
         }
 
     resultados.sort(key=lambda x: x["preco"])
-    return {"sucesso": True, "resultados": resultados, "erro": None}
+    return {"sucesso": True, "resultados": resultados[:max_resultados], "erro": None}

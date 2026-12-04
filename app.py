@@ -20,12 +20,21 @@ st.set_page_config(
     layout="wide",
 )
 
-# Garante que o banco SQLite exista ao iniciar
 init_db()
+
+# Chave padrão embutida para uso pessoal no Google Shopping (Serper.dev)
+DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
 
 
 def formatar_brl(valor: float) -> str:
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def obter_secret(nome: str, padrao: str = "") -> str:
+    try:
+        return st.secrets.get(nome, padrao) or padrao
+    except Exception:
+        return padrao
 
 
 # --- SIDEBAR: Cadastro e ações rápidas ---
@@ -96,7 +105,7 @@ with st.sidebar:
 st.title("🏷️ Rastreador e Comparador de Preços")
 st.caption("Monitoramento pessoal com checagem ao vivo, histórico completo e média histórica em SQLite.")
 
-tab_painel, tab_busca = st.tabs(["📊 Painel & Histórico", "🔍 Busca ao Vivo (Google / Web)"])
+tab_painel, tab_busca = st.tabs(["📊 Painel & Histórico", "🔍 Busca ao Vivo (Google Shopping / Web)"])
 
 with tab_painel:
     produtos = listar_produtos()
@@ -107,7 +116,6 @@ with tab_painel:
             "**Carregar Dados de Exemplo** para visualizar o dashboard."
         )
     else:
-        # Tabela resumo de todos os produtos
         resumo_rows = []
         for p in produtos:
             atual = p["ultimo_preco"]
@@ -140,7 +148,6 @@ with tab_painel:
 
         st.divider()
 
-        # Seleção de produto para análise detalhada
         opcoes = {f"{p['nome']} (#{p['id']})": p for p in produtos}
         escolha = st.selectbox("Selecione um produto para ver o histórico detalhado:", list(opcoes.keys()))
         prod_sel = opcoes[escolha]
@@ -173,7 +180,6 @@ with tab_painel:
                 st.success("Produto removido.")
                 st.rerun()
 
-        # Métricas principais
         if stats["total_registros"] > 0:
             m1, m2, m3, m4 = st.columns(4)
             delta_str = f"{stats['variacao_media_pct']:+.1f}% vs média"
@@ -191,7 +197,6 @@ with tab_painel:
             df_hist = pd.DataFrame(historico)
             df_hist["coletado_em"] = pd.to_datetime(df_hist["coletado_em"])
 
-            # Gráfico interativo com linha de média histórica
             fig = go.Figure()
             fig.add_trace(
                 go.Scatter(
@@ -228,7 +233,6 @@ with tab_painel:
             )
             st.plotly_chart(fig, use_container_width=True)
 
-            # Tabela de histórico completo + exportação CSV
             st.subheader("Histórico Completo de Coletas")
             df_exibir = df_hist[["coletado_em", "preco", "fonte"]].copy()
             df_exibir.columns = ["Data/Hora", "Preço (R$)", "Fonte"]
@@ -248,7 +252,7 @@ with tab_painel:
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços na Web")
-    st.write("Pesquise um produto para consultar ofertas ao vivo no Google Shopping / busca web e salvá-las no seu monitoramento.")
+    st.write("Pesquise qualquer produto para consultar ofertas ao vivo no Google Shopping Brasil.")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
@@ -262,7 +266,11 @@ with tab_busca:
 
     if pesquisar and termo_busca.strip():
         with st.spinner("Buscando ofertas ao vivo..."):
-            res_busca = buscar_precos_web(termo_busca)
+            res_busca = buscar_precos_web(
+                termo_busca,
+                serper_api_key=obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY),
+                serpapi_key=obter_secret("SERPAPI_KEY"),
+            )
         st.session_state["ultima_busca"] = res_busca
 
     res_salvo = st.session_state.get("ultima_busca")
