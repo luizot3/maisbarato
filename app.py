@@ -1,5 +1,8 @@
+import inspect
+
 import pandas as pd
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 from database import (
@@ -12,7 +15,7 @@ from database import (
     registrar_preco,
     remover_produto,
 )
-from scraper import buscar_preco_url, buscar_precos_web
+from scraper import buscar_preco_url, buscar_precos_web, limpar_preco
 
 st.set_page_config(
     page_title="Rastreador de Preços",
@@ -35,6 +38,51 @@ def obter_secret(nome: str, padrao: str = "") -> str:
         return st.secrets.get(nome, padrao) or padrao
     except Exception:
         return padrao
+
+
+def executar_busca_ao_vivo(termo: str) -> dict:
+    """Executa a busca usando scraper.py atualizado ou fallback direto via Serper.dev."""
+    serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
+    serpapi_key = obter_secret("SERPAPI_KEY")
+
+    sig = inspect.signature(buscar_precos_web)
+    if "serper_api_key" in sig.parameters:
+        return buscar_precos_web(
+            termo,
+            serper_api_key=serper_key,
+            serpapi_key=serpapi_key,
+        )
+
+    # Fallback caso scraper.py no servidor ainda esteja na versão antiga
+    try:
+        resp = requests.post(
+            "https://google.serper.dev/shopping",
+            json={"q": termo.strip(), "gl": "br", "hl": "pt-br", "num": 8},
+            headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
+            timeout=12,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        resultados = []
+        for item in data.get("shopping", [])[:8]:
+            preco_val = limpar_preco(str(item.get("price", "")))
+            link = item.get("link") or ""
+            if preco_val and link:
+                resultados.append(
+                    {
+                        "titulo": str(item.get("title", termo))[:90],
+                        "preco": preco_val,
+                        "loja": item.get("source") or "Google Shopping",
+                        "url": link,
+                        "fonte": "Google Shopping (Serper)",
+                    }
+                )
+        resultados.sort(key=lambda x: x["preco"])
+        if not resultados:
+            return {"sucesso": False, "resultados": [], "erro": "Nenhuma oferta encontrada para esse termo."}
+        return {"sucesso": True, "resultados": resultados, "erro": None}
+    except requests.RequestException as exc:
+        return {"sucesso": False, "resultados": [], "erro": f"Erro ao consultar Google Shopping: {exc}"}
 
 
 # --- SIDEBAR: Cadastro e ações rápidas ---
@@ -266,11 +314,7 @@ with tab_busca:
 
     if pesquisar and termo_busca.strip():
         with st.spinner("Buscando ofertas ao vivo..."):
-            res_busca = buscar_precos_web(
-                termo_busca,
-                serper_api_key=obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY),
-                serpapi_key=obter_secret("SERPAPI_KEY"),
-            )
+            res_busca = executar_busca_ao_vivo(termo_busca)
         st.session_state["ultima_busca"] = res_busca
 
     res_salvo = st.session_state.get("ultima_busca")
