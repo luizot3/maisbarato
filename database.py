@@ -45,7 +45,6 @@ def init_db(db_path: Path = DB_PATH) -> None:
             );
             """
         )
-        # Migrações seguras para bancos já existentes
         _garantir_coluna(conn, "produtos", "imagem_url", "TEXT DEFAULT ''")
         _garantir_coluna(conn, "historico_precos", "url_oferta", "TEXT DEFAULT ''")
 
@@ -58,9 +57,7 @@ def adicionar_produto(
     imagem_url: str = "",
     db_path: Path = DB_PATH,
 ) -> int:
-    """
-    Adiciona um produto ou agrupa em um produto já existente com o mesmo nome.
-    """
+    """Adiciona um produto ou agrupa em um produto já existente com o mesmo nome."""
     nome_limpo = " ".join(nome.strip().split())
     with get_connection(db_path) as conn:
         existente = conn.execute(
@@ -161,59 +158,66 @@ def obter_historico(produto_id: int, db_path: Path = DB_PATH) -> List[Dict]:
 
 
 def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
+    """
+    Calcula estatísticas completas incluindo média histórica e média saneada
+    (descartando outliers muito distantes quando há >= 4 registros).
+    """
     with get_connection(db_path) as conn:
-        agg = conn.execute(
-            """
-            SELECT COUNT(*) AS total_registros,
-                   AVG(preco) AS media_historica,
-                   MIN(preco) AS preco_minimo,
-                   MAX(preco) AS preco_maximo
-            FROM historico_precos
-            WHERE produto_id = ?
-            """,
-            (produto_id,),
-        ).fetchone()
-
-        ultimo = conn.execute(
+        rows = conn.execute(
             """
             SELECT preco, coletado_em
             FROM historico_precos
             WHERE produto_id = ?
-            ORDER BY coletado_em DESC, id DESC
-            LIMIT 1
+            ORDER BY coletado_em ASC, id ASC
             """,
             (produto_id,),
-        ).fetchone()
+        ).fetchall()
 
-    total = agg["total_registros"] or 0
-    if total == 0 or ultimo is None:
+    if not rows:
         return {
             "total_registros": 0,
             "preco_atual": None,
             "media_historica": None,
+            "mediana_historica": None,
             "preco_minimo": None,
             "preco_maximo": None,
             "variacao_media_pct": None,
             "ultima_atualizacao": None,
         }
 
-    preco_atual = float(ultimo["preco"])
-    media = float(agg["media_historica"])
+    precos = [float(r["preco"]) for r in rows]
+    total = len(precos)
+    preco_atual = precos[-1]
+    precos_ord = sorted(precos)
+
+    meio = total // 2
+    if total % 2 == 1:
+        mediana = precos_ord[meio]
+    else:
+        mediana = (precos_ord[meio - 1] + precos_ord[meio]) / 2.0
+
+    # Se houver 4+ registros, remove possíveis valores fora da curva (>2x ou <0.4x da mediana)
+    if total >= 4 and mediana > 0:
+        filtrados = [p for p in precos if 0.4 * mediana <= p <= 2.0 * mediana]
+        media = sum(filtrados) / len(filtrados) if filtrados else sum(precos) / total
+    else:
+        media = sum(precos) / total
+
     variacao = ((preco_atual - media) / media) * 100 if media > 0 else 0.0
 
     return {
         "total_registros": total,
         "preco_atual": round(preco_atual, 2),
         "media_historica": round(media, 2),
-        "preco_minimo": round(float(agg["preco_minimo"]), 2),
-        "preco_maximo": round(float(agg["preco_maximo"]), 2),
+        "mediana_historica": round(mediana, 2),
+        "preco_minimo": round(min(precos), 2),
+        "preco_maximo": round(max(precos), 2),
         "variacao_media_pct": round(variacao, 2),
-        "ultima_atualizacao": ultimo["coletado_em"],
+        "ultima_atualizacao": rows[-1]["coletado_em"],
     }
 
 
 def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
-    """Insere produtos e histórico de exemplo caso o banco esteja vazio."""
     if listar_produtos(db_path):
         return False
 
@@ -224,12 +228,12 @@ def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
             "loja": "Várias lojas",
             "preco_alvo": 1850.00,
             "precos": [
-                (2199.90, "Loja A"),
-                (2149.00, "Loja B"),
-                (2050.00, "Loja A"),
-                (1980.00, "Loja C"),
-                (1899.90, "Loja B"),
-                (1829.00, "Loja A"),
+                (2199.90, "Amazon"),
+                (2149.00, "Mercado Livre"),
+                (2050.00, "Amazon"),
+                (1980.00, "Magalu"),
+                (1899.90, "Mercado Livre"),
+                (1829.00, "Amazon"),
             ],
         },
         {
@@ -238,12 +242,12 @@ def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
             "loja": "Várias lojas",
             "preco_alvo": 1100.00,
             "precos": [
-                (1299.00, "Loja A"),
-                (1249.90, "Loja B"),
-                (1289.00, "Loja A"),
-                (1199.00, "Loja C"),
-                (1149.00, "Loja B"),
-                (1179.00, "Loja A"),
+                (1299.00, "Kabum"),
+                (1249.90, "Amazon"),
+                (1289.00, "Kabum"),
+                (1199.00, "Pichau"),
+                (1149.00, "Amazon"),
+                (1179.00, "Kabum"),
             ],
         },
     ]

@@ -13,12 +13,14 @@ HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
+        "Chrome/125.0.0.0 Safari/537.36"
     ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
     "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Cache-Control": "no-cache",
 }
 
-TIMEOUT = 10
+TIMEOUT = 12
 
 
 def limpar_preco(valor_str: str) -> Optional[float]:
@@ -101,6 +103,7 @@ def _extrair_preco_seletores(soup: BeautifulSoup) -> Optional[float]:
         ".andes-money-amount__fraction",
         ".a-price .a-offscreen",
         "[data-testid='price-value']",
+        "[data-testid='price-current']",
         "[itemprop='price']",
         ".price",
         ".preco",
@@ -115,91 +118,166 @@ def _extrair_preco_seletores(soup: BeautifulSoup) -> Optional[float]:
     return None
 
 
-def buscar_preco_url(url: str) -> Dict:
+def _extrair_preco_scripts_json(html_text: str) -> Optional[float]:
+    """Procura preços em estados JSON embutidos no HTML (__NEXT_DATA__, __PRELOADED_STATE__, etc.)."""
+    padroes = [
+        r'"(?:bestPrice|spotPrice|salePrice|lowPrice|priceAmount|preco|price)"\s*:\s*"?(?:R\$\s*)?(\d+(?:[.,]\d{1,2})?)"?',
+        r'"amount"\s*:\s*(\d+(?:\.\d{1,2})?)\s*,\s*"currency"\s*:\s*"BRL"',
+    ]
+    for padrao in padroes:
+        matches = re.findall(padrao, html_text)
+        for m in matches:
+            val = limpar_preco(m)
+            if val and 1.0 <= val <= 500000.0:
+                return val
+    return None
+
+
+def buscar_preco_url(
+    url: str,
+    nome_produto: str = "",
+    serper_api_key: Optional[str] = None,
+) -> Dict:
     """
-    Faz uma requisição ao vivo para a URL informada e extrai preço e foto do produto.
+    Faz checagem ao vivo na URL usando múltiplas camadas de extração (JSON-LD, meta tags,
+    seletores CSS, scripts JSON internos e regex). Se o site bloquear ou exigir JS,
+    faz fallback automático buscando o produto pelo nome no Google Shopping/marketplaces.
     """
+    titulo = None
+    loja = urlparse(url).netloc.replace("www.", "")
+    imagem_url = ""
+    preco = None
+    erro_http = None
+
     try:
         resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
         resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        titulo = soup.title.get_text(strip=True) if soup.title else "Produto"
+        imagem_url = _extrair_imagem_pagina(soup)
+
+        preco = (
+            _extrair_preco_json_ld(soup)
+            or _extrair_preco_meta(soup)
+            or _extrair_preco_seletores(soup)
+            or _extrair_preco_scripts_json(resp.text)
+        )
+
+        if preco is None:
+            texto = soup.get_text(" ", strip=True)
+            match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
+            if match:
+                preco = limpar_preco(match.group(1))
     except requests.RequestException as exc:
+        erro_http = str(exc)
+
+    if preco is not None:
         return {
-            "sucesso": False,
-            "preco": None,
-            "titulo": None,
-            "loja": urlparse(url).netloc,
-            "imagem_url": "",
-            "erro": f"Erro ao acessar a URL: {exc}",
-        }
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    titulo = soup.title.get_text(strip=True) if soup.title else "Produto"
-    loja = urlparse(url).netloc.replace("www.", "")
-    imagem_url = _extrair_imagem_pagina(soup)
-
-    preco = (
-        _extrair_preco_json_ld(soup)
-        or _extrair_preco_meta(soup)
-        or _extrair_preco_seletores(soup)
-    )
-
-    if preco is None:
-        texto = soup.get_text(" ", strip=True)
-        match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
-        if match:
-            preco = limpar_preco(match.group(1))
-
-    if preco is None:
-        return {
-            "sucesso": False,
-            "preco": None,
-            "titulo": titulo,
+            "sucesso": True,
+            "preco": preco,
+            "titulo": titulo or nome_produto or "Produto",
             "loja": loja,
             "imagem_url": imagem_url,
-            "erro": (
-                "Página carregada, mas o preço não foi identificado automaticamente "
-                "(o site pode exigir JavaScript ou proteção anti-bot)."
-            ),
+            "erro": None,
         }
 
+    # Fallback inteligente: se a URL direta bloqueou ou exigiu JS, consulta pelo nome do produto
+    termo_fallback = nome_produto.strip() or (titulo if titulo and titulo != "Produto" else "")
+    serper_key = serper_api_key or os.getenv("SERPER_API_KEY")
+    if termo_fallback and serper_key:
+        res_web = buscar_precos_web(termo_fallback, max_resultados=10, serper_api_key=serper_key)
+        if res_web["sucesso"] and res_web["resultados"]:
+            # Tenta achar oferta da mesma loja/domínio primeiro; senão usa a melhor oferta
+            oferta_escolhida = next(
+                (r for r in res_web["resultados"] if loja and loja.split(".")[0] in r["loja"].lower()),
+                res_web["resultados"][0],
+            )
+            return {
+                "sucesso": True,
+                "preco": oferta_escolhida["preco"],
+                "titulo": termo_fallback,
+                "loja": oferta_escolhida["loja"],
+                "imagem_url": imagem_url or oferta_escolhida.get("imagem_url", ""),
+                "erro": None,
+            }
+
     return {
-        "sucesso": True,
-        "preco": preco,
+        "sucesso": False,
+        "preco": None,
         "titulo": titulo,
         "loja": loja,
         "imagem_url": imagem_url,
-        "erro": None,
+        "erro": erro_http or "Não foi possível extrair o preço automaticamente desta URL.",
     }
 
 
 def _normalizar_tokens(nome: str) -> set:
     texto = unicodedata.normalize("NFKD", nome.lower()).encode("ascii", "ignore").decode("ascii")
+    texto = re.sub(r"(\d+)\s+(g|kg|ml|l|w|gb|tb|pol|un|unidades)\b", r"\1\2", texto)
     texto = re.sub(r"[^a-z0-9\s]", " ", texto)
-    stop = {"de", "da", "do", "dos", "das", "com", "para", "e", "em", "na", "no", "a", "o", "por"}
-    return {t for t in texto.split() if len(t) > 1 and t not in stop}
+
+    sinonimos = {
+        "sensitive": "sensivel",
+        "black": "preto",
+        "white": "branco",
+        "gen": "geracao",
+        "canais": "",
+        "canal": "",
+        "bluetooth": "bt",
+        "unidade": "un",
+        "unidades": "un",
+    }
+    stop = {
+        "de", "da", "do", "dos", "das", "com", "para", "e", "em",
+        "na", "no", "a", "o", "por", "barra", "original", "novo", "nova",
+    }
+
+    tokens = set()
+    for t in texto.split():
+        t = sinonimos.get(t, t)
+        if len(t) > 1 and t not in stop:
+            tokens.add(t)
+    return tokens
 
 
-def agrupar_ofertas_por_produto(ofertas: List[Dict], limiar_similaridade: float = 0.55) -> List[Dict]:
-    """
-    Agrupa ofertas individuais por nome de produto semelhante, remove duplicadas,
-    preserva a foto e ordena as ofertas de cada produto da mais barata para a mais cara.
-    """
+def _extrair_codigos_modelo(tokens: set) -> set:
+    return {t for t in tokens if any(c.isalpha() for c in t) and any(c.isdigit() for c in t)}
+
+
+def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
     grupos: List[Dict] = []
 
     for oferta in ofertas:
         tokens = _normalizar_tokens(oferta["titulo"])
+        modelos = _extrair_codigos_modelo(tokens)
         grupo_alvo = None
-        melhor_sim = 0.0
+        melhor_score = 0.0
 
         for g in grupos:
             g_tokens = g["_tokens"]
             if not tokens or not g_tokens:
                 continue
+
+            g_modelos = g["_modelos"]
+            if modelos and g_modelos and not (modelos & g_modelos):
+                nums_a = {re.sub(r"[a-z]", "", m) for m in modelos}
+                nums_b = {re.sub(r"[a-z]", "", m) for m in g_modelos}
+                if nums_a and nums_b and not (nums_a & nums_b):
+                    continue
+
             inter = len(tokens & g_tokens)
             uniao = len(tokens | g_tokens)
-            sim = inter / uniao if uniao > 0 else 0.0
-            if sim >= limiar_similaridade and sim > melhor_sim:
-                melhor_sim = sim
+            min_len = min(len(tokens), len(g_tokens))
+
+            jaccard = inter / uniao if uniao > 0 else 0.0
+            overlap = inter / min_len if min_len > 0 else 0.0
+
+            score = max(jaccard, overlap * 0.85)
+            if modelos and g_modelos and (modelos & g_modelos):
+                score += 0.15
+
+            if (jaccard >= 0.50 or overlap >= 0.72) and score > melhor_score:
+                melhor_score = score
                 grupo_alvo = g
 
         if grupo_alvo is None:
@@ -209,10 +287,13 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict], limiar_similaridade: float 
                     "imagem_url": oferta.get("imagem_url", ""),
                     "ofertas": [oferta],
                     "_tokens": tokens,
+                    "_modelos": modelos,
                     "_chaves_vistas": {(oferta["loja"].lower(), round(oferta["preco"], 2))},
                 }
             )
         else:
+            if 10 <= len(oferta["titulo"]) < len(grupo_alvo["nome"]):
+                grupo_alvo["nome"] = oferta["titulo"]
             chave = (oferta["loja"].lower(), round(oferta["preco"], 2))
             if chave not in grupo_alvo["_chaves_vistas"]:
                 grupo_alvo["ofertas"].append(oferta)
@@ -241,7 +322,7 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict], limiar_similaridade: float 
     return resultado_final
 
 
-def _buscar_via_serper(termo: str, api_key: str, max_resultados: int) -> List[Dict]:
+def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 25) -> List[Dict]:
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
@@ -253,7 +334,7 @@ def _buscar_via_serper(termo: str, api_key: str, max_resultados: int) -> List[Di
     for item in data.get("shopping", [])[:max_resultados]:
         preco_val = limpar_preco(str(item.get("price", "")))
         link = item.get("link") or ""
-        img = item.get("imageUrl") or item.get("thumbnail") or ""
+        img = item.get("imageUrl") or item.get("thumbnailUrl") or item.get("thumbnail") or ""
         if preco_val and link:
             resultados.append(
                 {
@@ -263,6 +344,55 @@ def _buscar_via_serper(termo: str, api_key: str, max_resultados: int) -> List[Di
                     "url": link,
                     "imagem_url": img,
                     "fonte": "Google Shopping",
+                }
+            )
+    return resultados
+
+
+def _buscar_via_serper_marketplaces(termo: str, api_key: str) -> List[Dict]:
+    url = "https://google.serper.dev/search"
+    query = (
+        f"{termo} (site:mercadolivre.com.br OR site:amazon.com.br OR "
+        f"site:shopee.com.br OR site:magazineluiza.com.br OR site:kabum.com.br)"
+    )
+    payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 15}
+    headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
+    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    mapa_lojas = {
+        "mercadolivre.com.br": "Mercado Livre",
+        "amazon.com.br": "Amazon",
+        "shopee.com.br": "Shopee",
+        "magazineluiza.com.br": "Magalu",
+        "kabum.com.br": "KaBuM!",
+    }
+
+    resultados: List[Dict] = []
+    for item in data.get("organic", []):
+        link = item.get("link") or ""
+        dominio = urlparse(link).netloc.lower().replace("www.", "")
+        loja_nome = next((nome for dom, nome in mapa_lojas.items() if dom in dominio), dominio)
+
+        preco_val = None
+        if item.get("priceRange"):
+            preco_val = limpar_preco(str(item["priceRange"]))
+        if not preco_val:
+            texto = f"{item.get('title', '')} {item.get('snippet', '')}"
+            match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
+            if match:
+                preco_val = limpar_preco(match.group(1))
+
+        if preco_val and link:
+            resultados.append(
+                {
+                    "titulo": str(item.get("title", termo)).split(" - ")[0].split(" | ")[0][:100],
+                    "preco": preco_val,
+                    "loja": loja_nome,
+                    "url": link,
+                    "imagem_url": item.get("thumbnailUrl") or "",
+                    "fonte": loja_nome,
                 }
             )
     return resultados
@@ -343,7 +473,6 @@ def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]
 
 
 def _buscar_via_comparador_html(termo: str, dominio: str, nome_fonte: str, max_resultados: int) -> List[Dict]:
-    """Busca ofertas em comparadores públicos brasileiros (Buscapé / Zoom)."""
     url = f"https://www.{dominio}/search?q={quote_plus(termo)}"
     resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
     if resp.status_code != 200:
@@ -385,14 +514,10 @@ def _buscar_via_comparador_html(termo: str, dominio: str, nome_fonte: str, max_r
 
 def buscar_precos_web(
     termo: str,
-    max_resultados: int = 16,
+    max_resultados: int = 25,
     serper_api_key: Optional[str] = None,
     serpapi_key: Optional[str] = None,
 ) -> Dict:
-    """
-    Consulta múltiplas fontes públicas em paralelo (Google Shopping, Buscapé, Zoom e Mercado Livre)
-    e agrupa os resultados pelo nome do produto.
-    """
     termo = termo.strip()
     if not termo:
         return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "erro": "Informe um termo de busca."}
@@ -401,9 +526,10 @@ def buscar_precos_web(
     serp_key = serpapi_key or os.getenv("SERPAPI_KEY")
 
     tarefas = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=5) as executor:
         if serper_key:
-            tarefas.append(executor.submit(_buscar_via_serper, termo, serper_key, max_resultados))
+            tarefas.append(executor.submit(_buscar_via_serper_shopping, termo, serper_key, max_resultados))
+            tarefas.append(executor.submit(_buscar_via_serper_marketplaces, termo, serper_key))
         elif serp_key:
             tarefas.append(executor.submit(_buscar_via_serpapi, termo, serp_key, max_resultados))
 
