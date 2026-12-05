@@ -48,6 +48,32 @@ def limpar_preco(valor_str: str) -> Optional[float]:
     return None
 
 
+def classificar_tipo_loja(loja: str, url: str = "", texto_extra: str = "") -> str:
+    """
+    Classifica a oferta entre 'fisica' (redes com loja física/retirada ou indicação presencial)
+    e 'online' (marketplaces e lojas exclusivamente online).
+    """
+    loja_low = (loja or "").lower()
+    url_low = (url or "").lower()
+    extra_low = (texto_extra or "").lower()
+
+    if any(p in extra_low for p in ("retire na loja", "retirada", "loja física", "loja fisica", "perto de você", "em estoque na loja")):
+        return "fisica"
+
+    redes_fisicas = (
+        "magalu", "magazine luiza", "casas bahia", "ponto", "extra", "carrefour",
+        "havan", "kalunga", "fast shop", "leroy merlin", "telhanorte", "riachuelo",
+        "renner", "c&a", "marisa", "drogasil", "drogaraia", "pague menos",
+        "drogarias pacheco", "panvel", "nissei", "condor", "muffato", "assai",
+        "atacadao", "americanas", "pernambucanas", "colombo", "gazim", "bemol",
+        "polishop", "centauro", "decathlon", "boticario", "natura",
+    )
+    if any(r in loja_low or r.replace(" ", "") in url_low for r in redes_fisicas):
+        return "fisica"
+
+    return "online"
+
+
 def _baixar_imagem(url: str) -> Optional[Image.Image]:
     if not url or not str(url).startswith(("http://", "https://")):
         return None
@@ -61,7 +87,6 @@ def _baixar_imagem(url: str) -> Optional[Image.Image]:
 
 
 def _calcular_assinatura_visual(img: Image.Image) -> Tuple[int, List[float]]:
-    """Calcula dHash (64 bits) + histograma RGB normalizado (48 bins) para comparação rápida."""
     cinza = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
     pixels = list(cinza.getdata())
     dhash = 0
@@ -73,7 +98,6 @@ def _calcular_assinatura_visual(img: Image.Image) -> Tuple[int, List[float]]:
 
     peq = img.resize((48, 48), Image.Resampling.BILINEAR)
     hist_bruto = peq.histogram()
-    # Reduz 256 bins por canal para 16 bins por canal (48 dimensões no total)
     hist = []
     for canal in range(3):
         base = canal * 256
@@ -85,7 +109,6 @@ def _calcular_assinatura_visual(img: Image.Image) -> Tuple[int, List[float]]:
 
 
 def comparar_imagens(img_a: Image.Image, img_b: Image.Image) -> float:
-    """Retorna similaridade visual entre 0.0 e 1.0 combinando estrutura (dHash) e cores."""
     hash_a, hist_a = _calcular_assinatura_visual(img_a)
     hash_b, hist_b = _calcular_assinatura_visual(img_b)
 
@@ -98,17 +121,21 @@ def comparar_imagens(img_a: Image.Image, img_b: Image.Image) -> float:
 
 def filtrar_por_similaridade_visual(
     ofertas: List[Dict],
-    imagem_referencia_url: str,
-    limiar: float = 0.58,
+    imagem_referencia_url: str = "",
+    limiar: float = 0.56,
 ) -> List[Dict]:
     """
-    Baixa as miniaturas das ofertas em paralelo, compara com a imagem do produto
-    monitorado e filtra resultados visualmente incompatíveis.
+    Usa comparação visual automatizada: se houver imagem de referência (do produto monitorado
+    ou da oferta principal da busca), filtra resultados visualmente divergentes em segundo plano.
     """
-    if not imagem_referencia_url or not ofertas:
+    if not ofertas:
         return ofertas
 
-    img_ref = _baixar_imagem(imagem_referencia_url)
+    ref_url = imagem_referencia_url or next((o.get("imagem_url", "") for o in ofertas if o.get("imagem_url")), "")
+    if not ref_url:
+        return ofertas
+
+    img_ref = _baixar_imagem(ref_url)
     if img_ref is None:
         return ofertas
 
@@ -130,21 +157,12 @@ def filtrar_por_similaridade_visual(
     for of in ofertas:
         u = of.get("imagem_url", "")
         if u in scores_por_url:
-            score = scores_por_url[u]
-            of["similaridade_visual"] = round(score * 100)
-            if score >= limiar:
+            if scores_por_url[u] >= limiar:
                 filtradas.append(of)
         else:
-            # Ofertas sem miniatura disponível permanecem sem penalidade, após as validadas
             filtradas.append(of)
 
-    if not filtradas:
-        return ofertas
-
-    filtradas.sort(
-        key=lambda x: (-(x.get("similaridade_visual") or 0), x["preco"])
-    )
-    return filtradas
+    return filtradas if filtradas else ofertas
 
 
 def _converter_data_serper(data_str: str) -> str:
@@ -399,6 +417,8 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
         ofertas_ord = sorted(g["ofertas"], key=lambda x: x["preco"])
         precos = [o["preco"] for o in ofertas_ord]
         fontes = sorted({o["fonte"] for o in ofertas_ord})
+        ofertas_online = [o for o in ofertas_ord if o.get("tipo_loja", "online") == "online"]
+        ofertas_fisicas = [o for o in ofertas_ord if o.get("tipo_loja") == "fisica"]
         resultado_final.append(
             {
                 "nome": g["nome"],
@@ -408,6 +428,8 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
                 "media_ofertas": round(sum(precos) / len(precos), 2),
                 "fontes": fontes,
                 "ofertas": ofertas_ord,
+                "ofertas_online": ofertas_online,
+                "ofertas_fisicas": ofertas_fisicas,
             }
         )
 
@@ -507,6 +529,7 @@ def buscar_preco_url(
                 "loja": loja or "Loja Principal",
                 "url": url,
                 "imagem_url": imagem_url,
+                "tipo_loja": classificar_tipo_loja(loja, url),
                 "fonte": "URL Direta",
             }
         )
@@ -539,7 +562,7 @@ def buscar_preco_url(
                 if not imagem_url:
                     imagem_url = melhor.get("imagem_url", "")
 
-    ofertas_encontradas.sort(key=lambda x: (-(x.get("similaridade_visual") or 0), x["preco"]))
+    ofertas_encontradas.sort(key=lambda x: x["preco"])
 
     if preco is not None:
         return {
@@ -577,6 +600,7 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
         link = item.get("link") or ""
         img = item.get("imageUrl") or item.get("thumbnailUrl") or item.get("thumbnail") or ""
         loja_nome = item.get("source") or urlparse(link).netloc.replace("www.", "")
+        extra = f"{item.get('delivery', '')} {' '.join(str(x) for x in (item.get('extensions') or []))}"
         if preco_val and link:
             resultados.append(
                 {
@@ -585,6 +609,7 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
                     "loja": loja_nome,
                     "url": link,
                     "imagem_url": img,
+                    "tipo_loja": classificar_tipo_loja(loja_nome, link, extra),
                     "fonte": "Google Shopping",
                 }
             )
@@ -640,6 +665,7 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
                     "loja": loja_nome,
                     "url": link,
                     "imagem_url": item.get("thumbnailUrl") or "",
+                    "tipo_loja": classificar_tipo_loja(loja_nome, link, texto),
                     "fonte": loja_nome,
                 }
             )
@@ -663,14 +689,16 @@ def _buscar_via_serpapi(termo: str, api_key: str, max_resultados: int) -> List[D
         preco_val = item.get("extracted_price") or limpar_preco(str(item.get("price", "")))
         link = item.get("product_link") or item.get("link") or ""
         img = item.get("thumbnail") or ""
+        loja_nome = item.get("source") or "Google Shopping"
         if preco_val and link:
             resultados.append(
                 {
                     "titulo": str(item.get("title", termo))[:100],
                     "preco": round(float(preco_val), 2),
-                    "loja": item.get("source") or "Google Shopping",
+                    "loja": loja_nome,
                     "url": link,
                     "imagem_url": img,
+                    "tipo_loja": classificar_tipo_loja(loja_nome, link, item.get("delivery", "")),
                     "fonte": "Google Shopping (SerpApi)",
                 }
             )
@@ -712,6 +740,7 @@ def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]
                     "loja": "Mercado Livre",
                     "url": link_el["href"],
                     "imagem_url": img_url,
+                    "tipo_loja": "online",
                     "fonte": "Mercado Livre",
                 }
             )
@@ -752,6 +781,7 @@ def _buscar_via_comparador_html(termo: str, dominio: str, nome_fonte: str, max_r
                     "loja": nome_fonte,
                     "url": href,
                     "imagem_url": img_url,
+                    "tipo_loja": "online",
                     "fonte": nome_fonte,
                 }
             )
@@ -819,11 +849,9 @@ def buscar_precos_web(
             "erro": "Nenhum anúncio correspondeu exatamente ao nome pesquisado.",
         }
 
-    # Comparativo visual: filtra e ordena ofertas comparando com a foto do produto escolhido
-    if imagem_referencia_url:
-        resultados = filtrar_por_similaridade_visual(resultados, imagem_referencia_url, limiar=0.58)
-    else:
-        resultados.sort(key=lambda x: x["preco"])
+    # Comparação visual automatizada em segundo plano para garantir fidelidade ao produto
+    resultados = filtrar_por_similaridade_visual(resultados, imagem_referencia_url, limiar=0.56)
+    resultados.sort(key=lambda x: x["preco"])
 
     grupos = agrupar_ofertas_por_produto(resultados)
     fontes_ativas = sorted({r["fonte"] for r in resultados})

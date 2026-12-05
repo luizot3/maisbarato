@@ -232,6 +232,7 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
                         "loja": item.get("source") or "Google Shopping",
                         "url": link,
                         "imagem_url": img,
+                        "tipo_loja": "online",
                         "fonte": "Google Shopping",
                     }
                 )
@@ -264,6 +265,8 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
                     "media_ofertas": round(sum(precos) / len(precos), 2),
                     "fontes": sorted({o["fonte"] for o in g["ofertas"]}),
                     "ofertas": g["ofertas"],
+                    "ofertas_online": g["ofertas"],
+                    "ofertas_fisicas": [],
                 }
             )
         grupos.sort(key=lambda x: x["menor_preco"])
@@ -370,20 +373,36 @@ def render_metricas_2x2(stats: dict) -> None:
     )
 
 
-def render_lista_ofertas_ao_vivo(ofertas: list) -> None:
-    if not ofertas:
-        return
-    st.markdown("**Lojas vendendo este produto agora:**")
+def _render_cards_ofertas(ofertas: list) -> None:
     for of in ofertas:
         with st.container(border=True):
             c_txt, c_btn = st.columns([3, 2])
             with c_txt:
-                sim_txt = f" · 🖼️ {of['similaridade_visual']}% similar" if of.get("similaridade_visual") else ""
                 st.markdown(f"**{of['loja']}** · **{formatar_brl(of['preco'])}**")
-                st.caption(f"Fonte: {of.get('fonte', of['loja'])}{sim_txt}")
+                st.caption(f"Fonte: {of.get('fonte', of['loja'])}")
             with c_btn:
                 rotulo = "🔗 Ver no Google" if "google.com" in of.get("url", "") else "🔗 Ir para a Loja"
                 st.link_button(rotulo, of["url"], use_container_width=True)
+
+
+def render_lista_ofertas_separadas(ofertas: list) -> None:
+    if not ofertas:
+        return
+    online = [o for o in ofertas if o.get("tipo_loja", "online") == "online"]
+    fisicas = [o for o in ofertas if o.get("tipo_loja") == "fisica"]
+
+    if online and fisicas:
+        t_on, t_fis = st.tabs([f"🛒 Lojas Online ({len(online)})", f"🏬 Lojas Físicas ({len(fisicas)})"])
+        with t_on:
+            _render_cards_ofertas(online)
+        with t_fis:
+            _render_cards_ofertas(fisicas)
+    elif online:
+        st.markdown(f"**🛒 Lojas Online ({len(online)}):**")
+        _render_cards_ofertas(online)
+    else:
+        st.markdown(f"**🏬 Lojas Físicas ({len(fisicas)}):**")
+        _render_cards_ofertas(fisicas)
 
 
 # --- SIDEBAR: Cadastro e ações rápidas ---
@@ -541,7 +560,7 @@ with tab_painel:
                     stats = calcular_estatisticas(p["id"])
 
                     if st.button("🔄 Checar Ao Vivo e Atualizar Média", key=f"chk_{p['id']}", use_container_width=True):
-                        with st.spinner("Comparando foto, lojas ao vivo e histórico na web..."):
+                        with st.spinner("Consultando lojas ao vivo e histórico na web..."):
                             res = checar_e_atualizar_media_seguro(
                                 p["url"],
                                 nome_produto=p["nome"],
@@ -569,7 +588,7 @@ with tab_painel:
                                     fonte=of["loja"],
                                     url_oferta=of["url"],
                                 )
-                            st.toast(f"Atualizado! {len(ofertas_enc)} loja(s) validada(s).")
+                            st.toast(f"Atualizado! {len(ofertas_enc)} loja(s) encontrada(s).")
                             st.rerun()
                         elif res["sucesso"]:
                             registrar_preco_seguro(
@@ -601,24 +620,12 @@ with tab_painel:
                     ofertas_salvas = st.session_state.get(f"ofertas_ao_vivo_{p['id']}", [])
                     if ofertas_salvas:
                         st.divider()
-                        render_lista_ofertas_ao_vivo(ofertas_salvas)
+                        render_lista_ofertas_separadas(ofertas_salvas)
 
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços por Produto")
-    st.caption("Consulta marketplaces com alta precisão pelo nome e compara visualmente com a foto de referência.")
-
-    produtos_existentes = listar_produtos()
-    opcoes_ref = {"Nenhuma (busca normal)": ""}
-    for prod in produtos_existentes:
-        if prod.get("imagem_url"):
-            opcoes_ref[f"Foto de: {prod['nome'][:45]}"] = prod["imagem_url"]
-
-    ref_escolhida = st.selectbox(
-        "Comparar visualmente com a foto de um produto monitorado (opcional):",
-        list(opcoes_ref.keys()),
-    )
-    img_ref_busca = opcoes_ref[ref_escolhida]
+    st.caption("Resultados filtrados automaticamente pelo nome e imagem, separados entre lojas online e lojas físicas.")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
@@ -631,8 +638,8 @@ with tab_busca:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
 
     if pesquisar and termo_busca.strip():
-        with st.spinner("Buscando ofertas e comparando imagens nos marketplaces..."):
-            res_busca = executar_busca_ao_vivo(termo_busca, imagem_referencia_url=img_ref_busca)
+        with st.spinner("Buscando e validando ofertas nos marketplaces..."):
+            res_busca = executar_busca_ao_vivo(termo_busca)
         st.session_state["ultima_busca"] = res_busca
 
     res_salvo = st.session_state.get("ultima_busca")
@@ -650,12 +657,14 @@ with tab_busca:
             for idx, grupo in enumerate(grupos):
                 melhor_oferta = grupo["ofertas"][0]
                 qtd_ofertas = len(grupo["ofertas"])
+                qtd_on = len(grupo.get("ofertas_online", []))
+                qtd_fis = len(grupo.get("ofertas_fisicas", []))
 
                 with st.container(border=True):
                     subtitulo_grp = (
                         f"A partir de {formatar_brl(grupo['menor_preco'])} · "
                         f"Média: {formatar_brl(grupo['media_ofertas'])} · "
-                        f"{qtd_ofertas} oferta(s)"
+                        f"{qtd_on} online / {qtd_fis} física(s)"
                     )
                     render_cabecalho_produto(
                         grupo["nome"],
@@ -698,4 +707,4 @@ with tab_busca:
                         st.rerun()
 
                     with st.expander(f"Ver {qtd_ofertas} oferta(s) de {grupo['nome'][:40]}..."):
-                        render_lista_ofertas_ao_vivo(grupo["ofertas"])
+                        render_lista_ofertas_separadas(grupo["ofertas"])
