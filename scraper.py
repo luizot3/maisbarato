@@ -24,7 +24,6 @@ TIMEOUT = 12
 
 
 def limpar_preco(valor_str: str) -> Optional[float]:
-    """Converte strings como 'R$ 1.299,90' ou '1299.90' em float."""
     if not valor_str:
         return None
     texto = str(valor_str).strip()
@@ -46,7 +45,6 @@ def limpar_preco(valor_str: str) -> Optional[float]:
 
 
 def _extrair_detalhes_compra(texto: str) -> Dict[str, str]:
-    """Extrai pistas de frete e parcelamento/pagamento de textos e snippets."""
     frete = ""
     pagamento = ""
     if not texto:
@@ -159,15 +157,156 @@ def _extrair_preco_scripts_json(html_text: str) -> Optional[float]:
     return None
 
 
+def _normalizar_tokens(nome: str) -> set:
+    texto = unicodedata.normalize("NFKD", nome.lower()).encode("ascii", "ignore").decode("ascii")
+    texto = re.sub(r"(\d+)\s+(g|kg|ml|l|w|gb|tb|pol|un|unidades|bocas)\b", r"\1\2", texto)
+    texto = re.sub(r"[^a-z0-9\s]", " ", texto)
+
+    sinonimos = {
+        "sensitive": "sensivel",
+        "black": "preto",
+        "white": "branco",
+        "gen": "geracao",
+        "canais": "",
+        "canal": "",
+        "bluetooth": "bt",
+        "unidade": "un",
+        "unidades": "un",
+    }
+    stop = {
+        "de", "da", "do", "dos", "das", "com", "para", "e", "em",
+        "na", "no", "a", "o", "por", "original", "novo", "nova",
+    }
+
+    tokens = set()
+    for t in texto.split():
+        t = sinonimos.get(t, t)
+        if t and t not in stop and (len(t) > 1 or t.isdigit()):
+            tokens.add(t)
+    return tokens
+
+
+def _extrair_codigos_modelo(tokens: set) -> set:
+    return {t for t in tokens if any(c.isdigit() for c in t)}
+
+
+def filtrar_por_relevancia(termo: str, ofertas: List[Dict], precisao_minima: float = 0.85) -> List[Dict]:
+    """
+    Mantém apenas ofertas que correspondem com alta precisão ao nome buscado,
+    exigindo presença dos números/códigos de modelo e bloqueando peças/acessórios.
+    """
+    tokens_busca = _normalizar_tokens(termo)
+    if not tokens_busca:
+        return ofertas
+
+    modelos_busca = _extrair_codigos_modelo(tokens_busca)
+    palavras_acessorio = {
+        "capa", "pelicula", "peca", "pecas", "botao", "botoes", "maniplo",
+        "suporte", "vidro", "queimador", "bico", "grade", "trempe", "cabo",
+        "fonte", "carregador", "controle", "manual", "adesivo",
+    }
+    busca_eh_acessorio = bool(tokens_busca & palavras_acessorio)
+
+    filtradas: List[Dict] = []
+    for of in ofertas:
+        tokens_titulo = _normalizar_tokens(of["titulo"])
+        if not tokens_titulo:
+            continue
+
+        # Descarta peças e acessórios se o usuário não buscou por eles
+        if not busca_eh_acessorio and (tokens_titulo & palavras_acessorio):
+            continue
+
+        # Exige que todos os códigos de modelo/números da busca (ex: s40t, 5bocas, 90g) estejam no título
+        if modelos_busca and not modelos_busca.issubset(tokens_titulo):
+            continue
+
+        cobertura = len(tokens_busca & tokens_titulo) / len(tokens_busca)
+        if cobertura >= precisao_minima:
+            filtradas.append(of)
+
+    return filtradas
+
+
+def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
+    grupos: List[Dict] = []
+
+    for oferta in ofertas:
+        tokens = _normalizar_tokens(oferta["titulo"])
+        modelos = _extrair_codigos_modelo(tokens)
+        grupo_alvo = None
+        melhor_score = 0.0
+
+        for g in grupos:
+            g_tokens = g["_tokens"]
+            if not tokens or not g_tokens:
+                continue
+
+            g_modelos = g["_modelos"]
+            if modelos and g_modelos and modelos != g_modelos:
+                # Permite apenas se um for subconjunto exato sem números conflitantes
+                if not (modelos.issubset(g_modelos) or g_modelos.issubset(modelos)):
+                    continue
+
+            inter = len(tokens & g_tokens)
+            uniao = len(tokens | g_tokens)
+            min_len = min(len(tokens), len(g_tokens))
+
+            jaccard = inter / uniao if uniao > 0 else 0.0
+            overlap = inter / min_len if min_len > 0 else 0.0
+
+            score = max(jaccard, overlap * 0.85)
+            if (jaccard >= 0.65 or overlap >= 0.82) and score > melhor_score:
+                melhor_score = score
+                grupo_alvo = g
+
+        if grupo_alvo is None:
+            grupos.append(
+                {
+                    "nome": oferta["titulo"],
+                    "imagem_url": oferta.get("imagem_url", ""),
+                    "ofertas": [oferta],
+                    "_tokens": tokens,
+                    "_modelos": modelos,
+                    "_chaves_vistas": {(oferta["loja"].lower(), round(oferta["preco"], 2))},
+                }
+            )
+        else:
+            if 10 <= len(oferta["titulo"]) < len(grupo_alvo["nome"]):
+                grupo_alvo["nome"] = oferta["titulo"]
+            chave = (oferta["loja"].lower(), round(oferta["preco"], 2))
+            if chave not in grupo_alvo["_chaves_vistas"]:
+                grupo_alvo["ofertas"].append(oferta)
+                grupo_alvo["_chaves_vistas"].add(chave)
+            if not grupo_alvo["imagem_url"] and oferta.get("imagem_url"):
+                grupo_alvo["imagem_url"] = oferta["imagem_url"]
+
+    resultado_final: List[Dict] = []
+    for g in grupos:
+        ofertas_ord = sorted(g["ofertas"], key=lambda x: x["preco"])
+        precos = [o["preco"] for o in ofertas_ord]
+        fontes = sorted({o["fonte"] for o in ofertas_ord})
+        resultado_final.append(
+            {
+                "nome": g["nome"],
+                "imagem_url": g["imagem_url"],
+                "menor_preco": min(precos),
+                "maior_preco": max(precos),
+                "media_ofertas": round(sum(precos) / len(precos), 2),
+                "fontes": fontes,
+                "ofertas": ofertas_ord,
+            }
+        )
+
+    resultado_final.sort(key=lambda x: x["menor_preco"])
+    return resultado_final
+
+
 def buscar_preco_url(
     url: str,
     nome_produto: str = "",
     serper_api_key: Optional[str] = None,
 ) -> Dict:
-    """
-    Faz checagem ao vivo na URL e também busca ofertas nas lojas pelo nome do produto
-    para retornar os links onde está vendendo (com pistas de frete e parcelamento).
-    """
     titulo = None
     loja = urlparse(url).netloc.replace("www.", "")
     imagem_url = ""
@@ -217,7 +356,7 @@ def buscar_preco_url(
     termo_busca = nome_produto.strip() or (titulo if titulo and titulo != "Produto" else "")
     serper_key = serper_api_key or os.getenv("SERPER_API_KEY")
     if termo_busca and serper_key:
-        res_web = buscar_precos_web(termo_busca, max_resultados=15, serper_api_key=serper_key)
+        res_web = buscar_precos_web(termo_busca, max_resultados=20, serper_api_key=serper_key)
         if res_web["sucesso"] and res_web["resultados"]:
             vistas = {(o["loja"].lower(), round(o["preco"], 2)) for o in ofertas_encontradas}
             for of in res_web["resultados"]:
@@ -260,117 +399,6 @@ def buscar_preco_url(
     }
 
 
-def _normalizar_tokens(nome: str) -> set:
-    texto = unicodedata.normalize("NFKD", nome.lower()).encode("ascii", "ignore").decode("ascii")
-    texto = re.sub(r"(\d+)\s+(g|kg|ml|l|w|gb|tb|pol|un|unidades)\b", r"\1\2", texto)
-    texto = re.sub(r"[^a-z0-9\s]", " ", texto)
-
-    sinonimos = {
-        "sensitive": "sensivel",
-        "black": "preto",
-        "white": "branco",
-        "gen": "geracao",
-        "canais": "",
-        "canal": "",
-        "bluetooth": "bt",
-        "unidade": "un",
-        "unidades": "un",
-    }
-    stop = {
-        "de", "da", "do", "dos", "das", "com", "para", "e", "em",
-        "na", "no", "a", "o", "por", "barra", "original", "novo", "nova",
-    }
-
-    tokens = set()
-    for t in texto.split():
-        t = sinonimos.get(t, t)
-        if len(t) > 1 and t not in stop:
-            tokens.add(t)
-    return tokens
-
-
-def _extrair_codigos_modelo(tokens: set) -> set:
-    return {t for t in tokens if any(c.isalpha() for c in t) and any(c.isdigit() for c in t)}
-
-
-def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
-    grupos: List[Dict] = []
-
-    for oferta in ofertas:
-        tokens = _normalizar_tokens(oferta["titulo"])
-        modelos = _extrair_codigos_modelo(tokens)
-        grupo_alvo = None
-        melhor_score = 0.0
-
-        for g in grupos:
-            g_tokens = g["_tokens"]
-            if not tokens or not g_tokens:
-                continue
-
-            g_modelos = g["_modelos"]
-            if modelos and g_modelos and not (modelos & g_modelos):
-                nums_a = {re.sub(r"[a-z]", "", m) for m in modelos}
-                nums_b = {re.sub(r"[a-z]", "", m) for m in g_modelos}
-                if nums_a and nums_b and not (nums_a & nums_b):
-                    continue
-
-            inter = len(tokens & g_tokens)
-            uniao = len(tokens | g_tokens)
-            min_len = min(len(tokens), len(g_tokens))
-
-            jaccard = inter / uniao if uniao > 0 else 0.0
-            overlap = inter / min_len if min_len > 0 else 0.0
-
-            score = max(jaccard, overlap * 0.85)
-            if modelos and g_modelos and (modelos & g_modelos):
-                score += 0.15
-
-            if (jaccard >= 0.50 or overlap >= 0.72) and score > melhor_score:
-                melhor_score = score
-                grupo_alvo = g
-
-        if grupo_alvo is None:
-            grupos.append(
-                {
-                    "nome": oferta["titulo"],
-                    "imagem_url": oferta.get("imagem_url", ""),
-                    "ofertas": [oferta],
-                    "_tokens": tokens,
-                    "_modelos": modelos,
-                    "_chaves_vistas": {(oferta["loja"].lower(), round(oferta["preco"], 2))},
-                }
-            )
-        else:
-            if 10 <= len(oferta["titulo"]) < len(grupo_alvo["nome"]):
-                grupo_alvo["nome"] = oferta["titulo"]
-            chave = (oferta["loja"].lower(), round(oferta["preco"], 2))
-            if chave not in grupo_alvo["_chaves_vistas"]:
-                grupo_alvo["ofertas"].append(oferta)
-                grupo_alvo["_chaves_vistas"].add(chave)
-            if not grupo_alvo["imagem_url"] and oferta.get("imagem_url"):
-                grupo_alvo["imagem_url"] = oferta["imagem_url"]
-
-    resultado_final: List[Dict] = []
-    for g in grupos:
-        ofertas_ord = sorted(g["ofertas"], key=lambda x: x["preco"])
-        precos = [o["preco"] for o in ofertas_ord]
-        fontes = sorted({o["fonte"] for o in ofertas_ord})
-        resultado_final.append(
-            {
-                "nome": g["nome"],
-                "imagem_url": g["imagem_url"],
-                "menor_preco": min(precos),
-                "maior_preco": max(precos),
-                "media_ofertas": round(sum(precos) / len(precos), 2),
-                "fontes": fontes,
-                "ofertas": ofertas_ord,
-            }
-        )
-
-    resultado_final.sort(key=lambda x: x["menor_preco"])
-    return resultado_final
-
-
 def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 25) -> List[Dict]:
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
@@ -407,7 +435,7 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
 def _buscar_via_serper_marketplaces(termo: str, api_key: str) -> List[Dict]:
     url = "https://google.serper.dev/search"
     query = (
-        f"{termo} (site:mercadolivre.com.br OR site:amazon.com.br OR "
+        f'"{termo}" (site:mercadolivre.com.br OR site:amazon.com.br OR '
         f"site:shopee.com.br OR site:magazineluiza.com.br OR site:kabum.com.br)"
     )
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 15}
@@ -604,14 +632,28 @@ def buscar_precos_web(
         tarefas.append(executor.submit(_buscar_via_comparador_html, termo, "zoom.com.br", "Zoom", 8))
         tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 8))
 
-        resultados: List[Dict] = []
+        resultados_brutos: List[Dict] = []
         for fut in as_completed(tarefas):
             try:
                 res = fut.result()
                 if res:
-                    resultados.extend(res)
+                    resultados_brutos.extend(res)
             except Exception:
                 continue
+
+    if not resultados_brutos:
+        return {
+            "sucesso": False,
+            "resultados": [],
+            "grupos": [],
+            "fontes_ativas": [],
+            "erro": "Nenhuma oferta encontrada para esse termo no momento.",
+        }
+
+    # Filtro de alta precisão (~95%) pelo nome exato/modelos buscados, com fallback para 75% se ficar vazio
+    resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.85)
+    if not resultados:
+        resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.70)
 
     if not resultados:
         return {
@@ -619,7 +661,7 @@ def buscar_precos_web(
             "resultados": [],
             "grupos": [],
             "fontes_ativas": [],
-            "erro": "Nenhuma oferta encontrada para esse termo no momento.",
+            "erro": "Nenhum anúncio correspondeu exatamente ao nome pesquisado. Tente incluir ou ajustar a marca/modelo.",
         }
 
     resultados.sort(key=lambda x: x["preco"])

@@ -1,5 +1,6 @@
 import html
 import inspect
+from datetime import datetime
 
 import requests
 import streamlit as st
@@ -24,11 +25,9 @@ st.set_page_config(
 
 init_db()
 
-# Chave padrão embutida para uso pessoal no Google Shopping e Marketplaces (Serper.dev)
 DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
 DEFAULT_CEP = "84500-122"
 
-# CSS responsivo para manter grade 2x2 e botões compactos no celular
 st.markdown(
     """
     <style>
@@ -50,13 +49,18 @@ st.markdown(
         margin-bottom: 2px;
     }
     .metric-val {
-        font-size: 1.18rem;
+        font-size: 1.15rem;
         font-weight: 700;
         line-height: 1.2;
     }
+    .metric-sub {
+        font-size: 0.74rem;
+        opacity: 0.72;
+        margin-top: 4px;
+    }
     .badge-oportunidade {
         display: inline-block;
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         font-weight: 600;
         padding: 2px 8px;
         border-radius: 999px;
@@ -78,22 +82,6 @@ st.markdown(
         color: #b2bec3;
         border: 1px solid rgba(149, 165, 166, 0.35);
     }
-    @media (max-width: 640px) {
-        div[data-testid="stHorizontalBlock"]:has(.acao-compacta) {
-            flex-direction: row !important;
-            flex-wrap: nowrap !important;
-            gap: 6px !important;
-        }
-        div[data-testid="stHorizontalBlock"]:has(.acao-compacta) > div[data-testid="column"] {
-            flex: 1 1 0 !important;
-            min-width: 0 !important;
-            width: auto !important;
-        }
-        div[data-testid="stHorizontalBlock"]:has(.acao-compacta) button {
-            padding: 0.35rem 0.4rem !important;
-            font-size: 0.82rem !important;
-        }
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -102,6 +90,18 @@ st.markdown(
 
 def formatar_brl(valor: float) -> str:
     return f"R$ {valor:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def formatar_data_curta(data_str: str) -> str:
+    if not data_str:
+        return "-"
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(str(data_str)[:19], fmt)
+            return dt.strftime("%d/%m/%Y %H:%M")
+        except ValueError:
+            continue
+    return str(data_str)
 
 
 def obter_secret(nome: str, padrao: str = "") -> str:
@@ -144,30 +144,31 @@ def atualizar_imagem_seguro(produto_id: int, imagem_url: str) -> None:
         fn(produto_id, imagem_url)
 
 
-def checar_preco_seguro(url: str, nome_produto: str = "") -> dict:
+def checar_e_atualizar_media_seguro(url: str, nome_produto: str = "") -> dict:
     serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
     sig = inspect.signature(buscar_preco_url)
     if "nome_produto" in sig.parameters:
-        return buscar_preco_url(url, nome_produto=nome_produto, serper_api_key=serper_key)
-    res = buscar_preco_url(url)
-    ofertas = []
-    if res["sucesso"]:
-        ofertas.append({"loja": res["loja"], "preco": res["preco"], "url": url, "frete": "", "pagamento": "", "fonte": "URL Direta"})
-    if nome_produto:
-        busca = executar_busca_ao_vivo(nome_produto)
-        if busca["sucesso"] and busca["resultados"]:
-            ofertas.extend(busca["resultados"])
-            if not res["sucesso"]:
-                melhor = busca["resultados"][0]
-                res = {
-                    "sucesso": True,
-                    "preco": melhor["preco"],
-                    "titulo": nome_produto,
-                    "loja": melhor["loja"],
-                    "imagem_url": melhor.get("imagem_url", ""),
-                    "erro": None,
-                }
-    res["ofertas_encontradas"] = ofertas
+        res = buscar_preco_url(url, nome_produto=nome_produto, serper_api_key=serper_key)
+    else:
+        res = buscar_preco_url(url)
+        ofertas = []
+        if res["sucesso"]:
+            ofertas.append({"loja": res["loja"], "preco": res["preco"], "url": url, "frete": "", "pagamento": "", "fonte": "URL Direta"})
+        if nome_produto:
+            busca = executar_busca_ao_vivo(nome_produto)
+            if busca["sucesso"] and busca["resultados"]:
+                ofertas.extend(busca["resultados"])
+                if not res["sucesso"]:
+                    melhor = busca["resultados"][0]
+                    res = {
+                        "sucesso": True,
+                        "preco": melhor["preco"],
+                        "titulo": nome_produto,
+                        "loja": melhor["loja"],
+                        "imagem_url": melhor.get("imagem_url", ""),
+                        "erro": None,
+                    }
+        res["ofertas_encontradas"] = ofertas
     return res
 
 
@@ -263,7 +264,7 @@ def calcular_badge_html(atual, media) -> str:
         return f"<span class='badge-oportunidade badge-bom'>{diff_pct:+.1f}% vs média</span>"
     if diff_pct >= 5.0:
         return f"<span class='badge-oportunidade badge-caro'>{diff_pct:+.1f}% vs média</span>"
-    return f"<span class='badge-oportunidade badge-neutro'>Na média</span>"
+    return "<span class='badge-oportunidade badge-neutro'>Na média</span>"
 
 
 def render_cabecalho_produto(
@@ -316,6 +317,8 @@ def render_metricas_2x2(stats: dict) -> None:
     media = formatar_brl(stats["media_historica"])
     minimo = formatar_brl(stats["preco_minimo"])
     maximo = formatar_brl(stats["preco_maximo"])
+    data_min = formatar_data_curta(stats.get("data_menor_preco", ""))
+    data_max = formatar_data_curta(stats.get("data_maior_preco", ""))
     badge = calcular_badge_html(stats["preco_atual"], stats["media_historica"])
 
     st.markdown(
@@ -332,10 +335,12 @@ def render_metricas_2x2(stats: dict) -> None:
             <div class="metric-card">
                 <div class="metric-label">Menor Preço</div>
                 <div class="metric-val">{minimo}</div>
+                <div class="metric-sub">📅 {html.escape(data_min)}</div>
             </div>
             <div class="metric-card">
                 <div class="metric-label">Maior Preço</div>
                 <div class="metric-val">{maximo}</div>
+                <div class="metric-sub">📅 {html.escape(data_max)}</div>
             </div>
         </div>
         """,
@@ -396,7 +401,7 @@ with st.sidebar:
 
                 if checar_agora:
                     with st.spinner("Consultando preço e foto ao vivo..."):
-                        res_url = checar_preco_seguro(url_input, nome_produto=nome_input)
+                        res_url = checar_e_atualizar_media_seguro(url_input, nome_produto=nome_input)
                     if not img_final and res_url.get("imagem_url"):
                         img_final = res_url["imagem_url"]
 
@@ -435,7 +440,7 @@ with st.sidebar:
             falhas = 0
             progresso = st.progress(0)
             for idx, prod in enumerate(produtos):
-                res = checar_preco_seguro(prod["url"], nome_produto=prod["nome"])
+                res = checar_e_atualizar_media_seguro(prod["url"], nome_produto=prod["nome"])
                 if res.get("imagem_url") and not prod.get("imagem_url"):
                     atualizar_imagem_seguro(prod["id"], res["imagem_url"])
                 if res["sucesso"]:
@@ -499,62 +504,50 @@ with tab_painel:
                 if aberto:
                     stats = calcular_estatisticas(p["id"])
 
-                    # Barra de ações compacta em linha única
-                    c1, c2, c3 = st.columns(3)
-                    with c1:
-                        st.markdown("<span class='acao-compacta'></span>", unsafe_allow_html=True)
-                        if st.button("🌐 Checar", key=f"chk_{p['id']}", use_container_width=True):
-                            with st.spinner("Consultando lojas ao vivo..."):
-                                res = checar_preco_seguro(p["url"], nome_produto=p["nome"])
-                            if res.get("imagem_url") and not img_final:
-                                atualizar_imagem_seguro(p["id"], res["imagem_url"])
-                            if res.get("ofertas_encontradas"):
-                                st.session_state[f"ofertas_ao_vivo_{p['id']}"] = res["ofertas_encontradas"]
-                            if res["sucesso"]:
+                    # Botão único para Checar Ao Vivo + Atualizar Média, e botão Excluir (sem vazar da caixa)
+                    if st.button("🔄 Checar Ao Vivo e Atualizar Média", key=f"chk_{p['id']}", use_container_width=True):
+                        with st.spinner("Consultando lojas e atualizando média..."):
+                            res = checar_e_atualizar_media_seguro(p["url"], nome_produto=p["nome"])
+                        if res.get("imagem_url") and not img_final:
+                            atualizar_imagem_seguro(p["id"], res["imagem_url"])
+                        ofertas_enc = res.get("ofertas_encontradas", [])
+                        if ofertas_enc:
+                            st.session_state[f"ofertas_ao_vivo_{p['id']}"] = ofertas_enc
+                            for of in ofertas_enc[:5]:
                                 registrar_preco_seguro(
                                     p["id"],
-                                    res["preco"],
-                                    fonte=res["loja"] or p.get("loja") or "Ao Vivo",
-                                    url_oferta=p["url"],
+                                    of["preco"],
+                                    fonte=of["loja"],
+                                    url_oferta=of["url"],
                                 )
-                                st.toast(f"Novo preço: {formatar_brl(res['preco'])}")
-                                st.rerun()
-                            else:
-                                st.warning(res["erro"])
-
-                    with c2:
-                        if st.button("🔄 Média", key=f"med_{p['id']}", use_container_width=True):
-                            with st.spinner("Atualizando média na web..."):
-                                busca = executar_busca_ao_vivo(p["nome"])
-                            if busca["sucesso"] and busca["resultados"]:
-                                st.session_state[f"ofertas_ao_vivo_{p['id']}"] = busca["resultados"]
-                                for of in busca["resultados"][:5]:
-                                    registrar_preco_seguro(
-                                        p["id"],
-                                        of["preco"],
-                                        fonte=of["loja"],
-                                        url_oferta=of["url"],
-                                    )
-                                st.toast("Média atualizada com ofertas atuais!")
-                                st.rerun()
-                            else:
-                                st.warning("Nenhuma nova oferta encontrada.")
-
-                    with c3:
-                        if st.button("🗑️ Excluir", key=f"del_{p['id']}", use_container_width=True):
-                            remover_produto(p["id"])
-                            st.session_state["produto_aberto_id"] = None
-                            st.toast("Produto removido.")
+                            st.toast(f"Atualizado! {len(ofertas_enc)} oferta(s) encontrada(s).")
                             st.rerun()
+                        elif res["sucesso"]:
+                            registrar_preco_seguro(
+                                p["id"],
+                                res["preco"],
+                                fonte=res["loja"] or p.get("loja") or "Ao Vivo",
+                                url_oferta=p["url"],
+                            )
+                            st.toast(f"Novo preço: {formatar_brl(res['preco'])}")
+                            st.rerun()
+                        else:
+                            st.warning(res["erro"])
+
+                    if st.button("🗑️ Excluir Produto", key=f"del_{p['id']}", use_container_width=True):
+                        remover_produto(p["id"])
+                        st.session_state["produto_aberto_id"] = None
+                        st.toast("Produto removido.")
+                        st.rerun()
 
                     if stats["total_registros"] > 0:
                         render_metricas_2x2(stats)
                         st.caption(
                             f"Base: {stats['total_registros']} coleta(s) · "
-                            f"Última: {stats['ultima_atualizacao']}"
+                            f"Última: {formatar_data_curta(stats['ultima_atualizacao'])}"
                         )
                     else:
-                        st.info("Sem registros ainda. Clique em **🌐 Checar** ou **🔄 Média**.")
+                        st.info("Sem registros ainda. Clique em **🔄 Checar Ao Vivo e Atualizar Média**.")
 
                     ofertas_salvas = st.session_state.get(f"ofertas_ao_vivo_{p['id']}", [])
                     if ofertas_salvas:
@@ -564,20 +557,20 @@ with tab_painel:
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços por Produto")
-    st.caption("Consulta Google Shopping, Shopee, Mercado Livre, Amazon, Magalu, KaBuM, Buscapé e Zoom, agrupando por produto.")
+    st.caption("Consulta Google Shopping, Shopee, Mercado Livre, Amazon, Magalu, KaBuM, Buscapé e Zoom com alta precisão pelo nome.")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
         termo_busca = st.text_input(
             "O que você quer pesquisar?",
-            placeholder="Ex: LG Soundbar S40T, Sabonete Dove 90g...",
+            placeholder="Ex: Fogão Mueller 5 Bocas Decorato, LG Soundbar S40T...",
             label_visibility="collapsed",
         )
     with col_btn:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
 
     if pesquisar and termo_busca.strip():
-        with st.spinner("Buscando e agrupando ofertas nos marketplaces..."):
+        with st.spinner("Buscando ofertas exatas nos marketplaces..."):
             res_busca = executar_busca_ao_vivo(termo_busca)
         st.session_state["ultima_busca"] = res_busca
 

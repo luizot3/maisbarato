@@ -57,7 +57,6 @@ def adicionar_produto(
     imagem_url: str = "",
     db_path: Path = DB_PATH,
 ) -> int:
-    """Adiciona um produto ou agrupa em um produto já existente com o mesmo nome."""
     nome_limpo = " ".join(nome.strip().split())
     with get_connection(db_path) as conn:
         existente = conn.execute(
@@ -159,8 +158,8 @@ def obter_historico(produto_id: int, db_path: Path = DB_PATH) -> List[Dict]:
 
 def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
     """
-    Calcula estatísticas completas incluindo média histórica e média saneada
-    (descartando outliers muito distantes quando há >= 4 registros).
+    Calcula estatísticas completas incluindo média histórica saneada e as datas
+    exatas em que ocorreram o menor e o maior preço.
     """
     with get_connection(db_path) as conn:
         rows = conn.execute(
@@ -180,7 +179,9 @@ def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
             "media_historica": None,
             "mediana_historica": None,
             "preco_minimo": None,
+            "data_menor_preco": None,
             "preco_maximo": None,
+            "data_maior_preco": None,
             "variacao_media_pct": None,
             "ultima_atualizacao": None,
         }
@@ -191,18 +192,16 @@ def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
     precos_ord = sorted(precos)
 
     meio = total // 2
-    if total % 2 == 1:
-        mediana = precos_ord[meio]
-    else:
-        mediana = (precos_ord[meio - 1] + precos_ord[meio]) / 2.0
+    mediana = precos_ord[meio] if total % 2 == 1 else (precos_ord[meio - 1] + precos_ord[meio]) / 2.0
 
-    # Se houver 4+ registros, remove possíveis valores fora da curva (>2x ou <0.4x da mediana)
     if total >= 4 and mediana > 0:
         filtrados = [p for p in precos if 0.4 * mediana <= p <= 2.0 * mediana]
         media = sum(filtrados) / len(filtrados) if filtrados else sum(precos) / total
     else:
         media = sum(precos) / total
 
+    menor_row = min(rows, key=lambda r: float(r["preco"]))
+    maior_row = max(rows, key=lambda r: float(r["preco"]))
     variacao = ((preco_atual - media) / media) * 100 if media > 0 else 0.0
 
     return {
@@ -210,8 +209,10 @@ def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
         "preco_atual": round(preco_atual, 2),
         "media_historica": round(media, 2),
         "mediana_historica": round(mediana, 2),
-        "preco_minimo": round(min(precos), 2),
-        "preco_maximo": round(max(precos), 2),
+        "preco_minimo": round(float(menor_row["preco"]), 2),
+        "data_menor_preco": menor_row["coletado_em"],
+        "preco_maximo": round(float(maior_row["preco"]), 2),
+        "data_maior_preco": maior_row["coletado_em"],
         "variacao_media_pct": round(variacao, 2),
         "ultima_atualizacao": rows[-1]["coletado_em"],
     }
