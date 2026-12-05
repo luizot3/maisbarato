@@ -26,7 +26,6 @@ HEADERS = {
 
 TIMEOUT = 12
 
-# Redes e lojas com unidade física confirmada em Irati - PR
 LOJAS_FISICAS_IRATI_PR = {
     "magalu": "Magalu (Centro - Irati/PR)",
     "magazine luiza": "Magazine Luiza (Centro - Irati/PR)",
@@ -62,11 +61,6 @@ def limpar_preco(valor_str: str) -> Optional[float]:
 
 
 def classificar_tipo_loja_irati(loja: str, url: str = "", texto_extra: str = "", forcar_irati: bool = False) -> Tuple[str, str]:
-    """
-    Classifica uma oferta como 'fisica' APENAS se corresponder a lojas com presença física
-    em Irati - PR (ou resultado local de Irati/PR); todas as demais ficam como 'online'.
-    Retorna (tipo_loja, nome_loja_formatado).
-    """
     loja_low = (loja or "").lower()
     url_low = (url or "").lower()
     extra_low = (texto_extra or "").lower()
@@ -82,9 +76,6 @@ def classificar_tipo_loja_irati(loja: str, url: str = "", texto_extra: str = "",
 
 
 def eh_busca_generica(termo: str) -> bool:
-    """
-    Identifica buscas genéricas (ex: 'kit meias cano curto', sem modelo específico ou números).
-    """
     tokens = _normalizar_tokens(termo)
     modelos = _extrair_codigos_modelo(tokens)
     return len(modelos) == 0 and len(tokens) <= 5
@@ -436,10 +427,9 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict], ordenar_por_popularidade: b
         notas = [float(o["nota"]) for o in ofertas_ord if o.get("nota")]
         avaliacoes = [int(o["avaliacoes"]) for o in ofertas_ord if o.get("avaliacoes")]
         nota_media = round(max(notas), 1) if notas else None
-        total_aval = sum(avaliacoes)
+        total_aval = max(avaliacoes) if avaliacoes else 0
         recomendado = any(o.get("recomendado_comunidade") for o in ofertas_ord)
 
-        # Score de popularidade/qualidade para buscas genéricas
         score_pop = (nota_media or 0.0) * math.log10(total_aval + 10) + (2.0 if recomendado else 0.0) + len(ofertas_ord) * 0.5
 
         resultado_final.append(
@@ -571,7 +561,7 @@ def buscar_preco_url(
     if termo_busca and serper_key:
         res_web = buscar_precos_web(
             termo_busca,
-            max_resultados=20,
+            max_resultados=40,
             serper_api_key=serper_key,
             imagem_referencia_url=img_ref,
         )
@@ -617,7 +607,7 @@ def buscar_preco_url(
     }
 
 
-def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 30) -> List[Dict]:
+def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 40) -> List[Dict]:
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
@@ -633,7 +623,12 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
         loja_bruta = item.get("source") or urlparse(link).netloc.replace("www.", "")
         tipo_l, loja_nome = classificar_tipo_loja_irati(loja_bruta, link)
         nota = item.get("rating")
-        avaliacoes = item.get("ratingCount") or 0
+        avaliacoes = item.get("ratingCount") or item.get("reviews") or 0
+        try:
+            avaliacoes = int(str(avaliacoes).replace(".", "").replace(",", ""))
+        except ValueError:
+            avaliacoes = 0
+
         if preco_val and link:
             resultados.append(
                 {
@@ -652,10 +647,6 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
 
 
 def _buscar_via_serper_mais_vendidos_comunidade(termo: str, api_key: str) -> List[Dict]:
-    """
-    Para buscas genéricas, pesquisa recomendações, mais vendidos e reviews em comunidades/vídeos
-    e marketplaces (Amazon, Mercado Livre, Shopee, YouTube, Reddit/fóruns).
-    """
     url = "https://google.serper.dev/search"
     query = f'"{termo}" ("mais vendido" OR "melhor" OR "custo benefício" OR "avaliações") R$ -site:google.com'
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 15}
@@ -690,6 +681,8 @@ def _buscar_via_serper_mais_vendidos_comunidade(termo: str, api_key: str) -> Lis
                     "url": link,
                     "imagem_url": item.get("thumbnailUrl") or "",
                     "tipo_loja": tipo_l,
+                    "nota": item.get("rating"),
+                    "avaliacoes": item.get("ratingCount") or 0,
                     "recomendado_comunidade": True,
                     "fonte": "Mais Vendidos / Comunidade",
                 }
@@ -698,7 +691,6 @@ def _buscar_via_serper_mais_vendidos_comunidade(termo: str, api_key: str) -> Lis
 
 
 def _buscar_via_serper_irati_pr(termo: str, api_key: str) -> List[Dict]:
-    """Busca especificamente lojas físicas na cidade de Irati - PR."""
     url = "https://google.serper.dev/search"
     query = f'"{termo}" "Irati" "PR" R$ -site:google.com'
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 10}
@@ -777,6 +769,8 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
                     "url": link,
                     "imagem_url": item.get("thumbnailUrl") or "",
                     "tipo_loja": tipo_l,
+                    "nota": item.get("rating"),
+                    "avaliacoes": item.get("ratingCount") or 0,
                     "fonte": loja_bruta,
                 }
             )
@@ -829,7 +823,7 @@ def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]
 
 def buscar_precos_web(
     termo: str,
-    max_resultados: int = 30,
+    max_resultados: int = 40,
     serper_api_key: Optional[str] = None,
     serpapi_key: Optional[str] = None,
     imagem_referencia_url: str = "",
@@ -842,12 +836,14 @@ def buscar_precos_web(
     generica = eh_busca_generica(termo)
 
     tarefas = []
-    with ThreadPoolExecutor(max_workers=5) as executor:
+    with ThreadPoolExecutor(max_workers=6) as executor:
         if serper_key:
+            # Google Shopping como base principal ampliada (até 40 resultados)
             tarefas.append(executor.submit(_buscar_via_serper_shopping, termo, serper_key, max_resultados))
             tarefas.append(executor.submit(_buscar_via_serper_lojas_diretas, termo, serper_key))
             tarefas.append(executor.submit(_buscar_via_serper_irati_pr, termo, serper_key))
             if generica:
+                tarefas.append(executor.submit(_buscar_via_serper_shopping, f"{termo} mais vendido", serper_key, 25))
                 tarefas.append(executor.submit(_buscar_via_serper_mais_vendidos_comunidade, termo, serper_key))
 
         tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 10))
@@ -873,11 +869,10 @@ def buscar_precos_web(
 
     resultados_brutos.sort(key=lambda x: ("google.com" in x.get("url", ""), x["preco"]))
 
-    # Em buscas genéricas (sem marca/modelo), permite diversidade de marcas mantendo todas as palavras do termo
-    limiar_texto = 0.75 if generica else 0.85
+    limiar_texto = 0.70 if generica else 0.85
     resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=limiar_texto)
     if not resultados:
-        resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.65)
+        resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.55)
 
     if not resultados:
         return {

@@ -32,7 +32,7 @@ init_db()
 
 DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
 
-# Visual escuro estilizado inspirado no app do Nubank (roxo vibrante + contrastes limpos)
+# Visual escuro estilizado inspirado no app do Nubank
 st.markdown(
     """
     <style>
@@ -114,8 +114,8 @@ st.markdown(
     }
     .badge-nota {
         display: inline-block;
-        font-size: 0.74rem;
-        font-weight: 600;
+        font-size: 0.75rem;
+        font-weight: 700;
         padding: 2px 8px;
         border-radius: 999px;
         background: rgba(251, 191, 36, 0.16);
@@ -250,14 +250,14 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
     try:
         resp = requests.post(
             "https://google.serper.dev/shopping",
-            json={"q": termo.strip(), "gl": "br", "hl": "pt-br", "num": 20},
+            json={"q": termo.strip(), "gl": "br", "hl": "pt-br", "num": 40},
             headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
             timeout=12,
         )
         resp.raise_for_status()
         data = resp.json()
         resultados = []
-        for item in data.get("shopping", [])[:20]:
+        for item in data.get("shopping", [])[:40]:
             preco_val = limpar_preco(str(item.get("price", "")))
             link = item.get("link") or ""
             img = item.get("imageUrl") or item.get("thumbnailUrl") or item.get("thumbnail") or ""
@@ -270,6 +270,8 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
                         "url": link,
                         "imagem_url": img,
                         "tipo_loja": "online",
+                        "nota": item.get("rating"),
+                        "avaliacoes": item.get("ratingCount") or 0,
                         "fonte": "Google Shopping",
                     }
                 )
@@ -293,6 +295,8 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
         grupos = []
         for g in grupos_map.values():
             precos = [o["preco"] for o in g["ofertas"]]
+            notas = [float(o["nota"]) for o in g["ofertas"] if o.get("nota")]
+            avals = [int(o["avaliacoes"]) for o in g["ofertas"] if o.get("avaliacoes")]
             grupos.append(
                 {
                     "nome": g["nome"],
@@ -300,6 +304,8 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
                     "menor_preco": min(precos),
                     "maior_preco": max(precos),
                     "media_ofertas": round(sum(precos) / len(precos), 2),
+                    "nota": round(max(notas), 1) if notas else None,
+                    "avaliacoes": max(avals) if avals else 0,
                     "fontes": sorted({o["fonte"] for o in g["ofertas"]}),
                     "ofertas": g["ofertas"],
                     "ofertas_online": g["ofertas"],
@@ -328,6 +334,14 @@ def calcular_badge_html(atual, media) -> str:
     if diff_pct >= 5.0:
         return f"<span class='badge-oportunidade badge-caro'>{diff_pct:+.1f}% vs média</span>"
     return "<span class='badge-oportunidade badge-neutro'>Na média</span>"
+
+
+def formatar_badge_avaliacao(nota, avaliacoes: int = 0) -> str:
+    if not nota:
+        return ""
+    if avaliacoes and int(avaliacoes) > 0:
+        return f"<span class='badge-nota'>⭐ {nota} ({int(avaliacoes)})</span>"
+    return f"<span class='badge-nota'>⭐ {nota}</span>"
 
 
 def render_cabecalho_produto(
@@ -425,8 +439,7 @@ def _render_cards_ofertas(ofertas: list) -> None:
                 st.link_button(rotulo, of["url"], use_container_width=True)
 
 
-def render_lista_ofertas_expansiveis(ofertas: list, chave_prefixo: str = "") -> None:
-    """Separa Lojas Online e Lojas Físicas (Irati/PR) em abas retráteis (abrir e fechar)."""
+def render_lista_ofertas_expansiveis(ofertas: list) -> None:
     if not ofertas:
         return
     online = [o for o in ofertas if o.get("tipo_loja", "online") == "online"]
@@ -436,11 +449,10 @@ def render_lista_ofertas_expansiveis(ofertas: list, chave_prefixo: str = "") -> 
         with st.expander(f"🛒 Lojas Online ({len(online)})", expanded=False):
             _render_cards_ofertas(online)
 
-    if fisicas:
-        with st.expander(f"🏬 Lojas Físicas em Irati - PR ({len(fisicas)})", expanded=False):
+    with st.expander(f"🏬 Lojas Físicas em Irati - PR ({len(fisicas)})", expanded=False):
+        if fisicas:
             _render_cards_ofertas(fisicas)
-    else:
-        with st.expander("🏬 Lojas Físicas em Irati - PR (0)", expanded=False):
+        else:
             st.caption("Nenhuma oferta encontrada nas lojas físicas cadastradas de Irati - PR para este item.")
 
 
@@ -659,12 +671,12 @@ with tab_painel:
                     ofertas_salvas = st.session_state.get(f"ofertas_ao_vivo_{p['id']}", [])
                     if ofertas_salvas:
                         st.divider()
-                        render_lista_ofertas_expansiveis(ofertas_salvas, chave_prefixo=f"p_{p['id']}")
+                        render_lista_ofertas_expansiveis(ofertas_salvas)
 
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços")
-    st.caption("Buscas genéricas priorizam os mais vendidos e melhores avaliados; lojas físicas consideram apenas Irati - PR.")
+    st.caption("Base ampliada do Google Shopping + marketplaces + lojas de Irati - PR.")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
@@ -677,9 +689,10 @@ with tab_busca:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
 
     if pesquisar and termo_busca.strip():
-        with st.spinner("Buscando mais vendidos, avaliações e lojas em Irati/PR..."):
+        with st.spinner("Buscando no Google Shopping, mais vendidos e lojas em Irati/PR..."):
             res_busca = executar_busca_ao_vivo(termo_busca)
         st.session_state["ultima_busca"] = res_busca
+        st.session_state["busca_aberta_idx"] = None
 
     res_salvo = st.session_state.get("ultima_busca")
     if res_salvo:
@@ -688,66 +701,75 @@ with tab_busca:
         else:
             grupos = res_salvo.get("grupos", [])
             eh_gen = res_salvo.get("generica", False)
-            aviso_ord = "Ordenado por melhores avaliações e popularidade" if eh_gen else "Ordenado por menor preço"
-            st.success(f"{len(grupos)} produto(s) encontrado(s) · {aviso_ord}")
+            aviso_ord = "Ordenado por melhores avaliações e mais vendidos" if eh_gen else "Ordenado por menor preço"
+            st.success(f"{len(grupos)} produto(s) · {aviso_ord}")
+
+            if "busca_aberta_idx" not in st.session_state:
+                st.session_state["busca_aberta_idx"] = None
 
             for idx, grupo in enumerate(grupos):
                 melhor_oferta = grupo["ofertas"][0]
                 qtd_on = len(grupo.get("ofertas_online", []))
                 qtd_fis = len(grupo.get("ofertas_fisicas", []))
+                aberto_busca = st.session_state["busca_aberta_idx"] == idx
 
-                extra_badge = ""
-                if grupo.get("nota"):
-                    aval_txt = f" ({grupo['avaliacoes']})" if grupo.get("avaliacoes") else ""
-                    extra_badge = f"<span class='badge-nota'>⭐ {grupo['nota']}{aval_txt}</span>"
-                elif grupo.get("recomendado"):
+                extra_badge = formatar_badge_avaliacao(grupo.get("nota"), grupo.get("avaliacoes", 0))
+                if not extra_badge and grupo.get("recomendado"):
                     extra_badge = "<span class='badge-nota'>🏆 Popular</span>"
 
                 with st.container(border=True):
-                    subtitulo_grp = (
-                        f"A partir de {formatar_brl(grupo['menor_preco'])} · "
-                        f"Média: {formatar_brl(grupo['media_ofertas'])} · "
-                        f"{qtd_on} online / {qtd_fis} Irati-PR"
-                    )
+                    # Visual clean: apenas foto, nome, avaliação e menor preço
+                    subtitulo_clean = f"A partir de {formatar_brl(grupo['menor_preco'])}"
                     render_cabecalho_produto(
                         grupo["nome"],
-                        subtitulo_grp,
+                        subtitulo_clean,
                         grupo.get("imagem_url", ""),
-                        tamanho=58,
+                        tamanho=56,
                         extra_badge_html=extra_badge,
                     )
 
-                    if st.button("➕ Monitorar Produto e Ofertas", key=f"mon_grp_{idx}", use_container_width=True):
-                        if "imagens_cache" not in st.session_state:
-                            st.session_state["imagens_cache"] = {}
-                        if grupo.get("imagem_url"):
-                            st.session_state["imagens_cache"][grupo["nome"]] = grupo["imagem_url"]
-
-                        pid = salvar_produto_seguro(
-                            nome=grupo["nome"],
-                            url=melhor_oferta["url"],
-                            loja=melhor_oferta["loja"],
-                            imagem_url=grupo.get("imagem_url", ""),
-                        )
-                        st.session_state[f"ofertas_ao_vivo_{pid}"] = grupo["ofertas"]
-                        for of in grupo["ofertas"]:
-                            registrar_preco_seguro(
-                                pid,
-                                of["preco"],
-                                fonte=of["loja"],
-                                url_oferta=of["url"],
-                            )
-                        if buscar_historico_web:
-                            serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
-                            for hw in buscar_historico_web(grupo["nome"], serper_api_key=serper_key):
-                                registrar_preco_seguro(
-                                    pid,
-                                    hw["preco"],
-                                    fonte=hw["fonte"],
-                                    url_oferta=hw["url"],
-                                    coletado_em=hw["data"],
-                                )
-                        st.toast(f"'{grupo['nome'][:35]}' salvo em Produtos Monitorados!")
+                    label_busca_btn = "🔼 Recolher preços e ofertas" if aberto_busca else "🔽 Ver preços e ofertas"
+                    if st.button(label_busca_btn, key=f"tog_b_{idx}", use_container_width=True):
+                        st.session_state["busca_aberta_idx"] = None if aberto_busca else idx
                         st.rerun()
 
-                    render_lista_ofertas_expansiveis(grupo["ofertas"], chave_prefixo=f"g_{idx}")
+                    if aberto_busca:
+                        st.caption(
+                            f"Média atual: {formatar_brl(grupo['media_ofertas'])} · "
+                            f"{qtd_on} loja(s) online · {qtd_fis} em Irati - PR"
+                        )
+
+                        if st.button("➕ Monitorar Produto e Ofertas", key=f"mon_grp_{idx}", use_container_width=True):
+                            if "imagens_cache" not in st.session_state:
+                                st.session_state["imagens_cache"] = {}
+                            if grupo.get("imagem_url"):
+                                st.session_state["imagens_cache"][grupo["nome"]] = grupo["imagem_url"]
+
+                            pid = salvar_produto_seguro(
+                                nome=grupo["nome"],
+                                url=melhor_oferta["url"],
+                                loja=melhor_oferta["loja"],
+                                imagem_url=grupo.get("imagem_url", ""),
+                            )
+                            st.session_state[f"ofertas_ao_vivo_{pid}"] = grupo["ofertas"]
+                            for of in grupo["ofertas"]:
+                                registrar_preco_seguro(
+                                    pid,
+                                    of["preco"],
+                                    fonte=of["loja"],
+                                    url_oferta=of["url"],
+                                )
+                            if buscar_historico_web:
+                                serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
+                                for hw in buscar_historico_web(grupo["nome"], serper_api_key=serper_key):
+                                    registrar_preco_seguro(
+                                        pid,
+                                        hw["preco"],
+                                        fonte=hw["fonte"],
+                                        url_oferta=hw["url"],
+                                        coletado_em=hw["data"],
+                                    )
+                            st.toast(f"'{grupo['nome'][:35]}' salvo em Produtos Monitorados!")
+                            st.rerun()
+
+                        render_lista_ofertas_expansiveis(grupo["ofertas"])
