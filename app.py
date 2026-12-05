@@ -17,6 +17,11 @@ from database import (
 )
 from scraper import buscar_preco_url, buscar_precos_web, limpar_preco
 
+try:
+    from scraper import buscar_historico_web
+except ImportError:
+    buscar_historico_web = None
+
 st.set_page_config(
     page_title="Rastreador de Preços",
     page_icon="🏷️",
@@ -26,7 +31,6 @@ st.set_page_config(
 init_db()
 
 DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
-DEFAULT_CEP = "84500-122"
 
 st.markdown(
     """
@@ -130,11 +134,14 @@ def registrar_preco_seguro(
     preco: float,
     fonte: str = "Web Scraping",
     url_oferta: str = "",
+    coletado_em: str = "",
 ) -> int:
     sig = inspect.signature(registrar_preco)
     kwargs = {"fonte": fonte}
     if "url_oferta" in sig.parameters:
         kwargs["url_oferta"] = url_oferta
+    if "coletado_em" in sig.parameters and coletado_em:
+        kwargs["coletado_em"] = coletado_em
     return registrar_preco(produto_id, preco, **kwargs)
 
 
@@ -144,18 +151,28 @@ def atualizar_imagem_seguro(produto_id: int, imagem_url: str) -> None:
         fn(produto_id, imagem_url)
 
 
-def checar_e_atualizar_media_seguro(url: str, nome_produto: str = "") -> dict:
+def checar_e_atualizar_media_seguro(
+    url: str,
+    nome_produto: str = "",
+    imagem_referencia_url: str = "",
+) -> dict:
     serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
     sig = inspect.signature(buscar_preco_url)
+    kwargs = {}
     if "nome_produto" in sig.parameters:
-        res = buscar_preco_url(url, nome_produto=nome_produto, serper_api_key=serper_key)
-    else:
-        res = buscar_preco_url(url)
+        kwargs["nome_produto"] = nome_produto
+        kwargs["serper_api_key"] = serper_key
+    if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
+        kwargs["imagem_referencia_url"] = imagem_referencia_url
+
+    res = buscar_preco_url(url, **kwargs)
+
+    if "ofertas_encontradas" not in res:
         ofertas = []
         if res["sucesso"]:
-            ofertas.append({"loja": res["loja"], "preco": res["preco"], "url": url, "frete": "", "pagamento": "", "fonte": "URL Direta"})
+            ofertas.append({"loja": res["loja"], "preco": res["preco"], "url": url, "fonte": "URL Direta"})
         if nome_produto:
-            busca = executar_busca_ao_vivo(nome_produto)
+            busca = executar_busca_ao_vivo(nome_produto, imagem_referencia_url=imagem_referencia_url)
             if busca["sucesso"] and busca["resultados"]:
                 ofertas.extend(busca["resultados"])
                 if not res["sucesso"]:
@@ -169,20 +186,27 @@ def checar_e_atualizar_media_seguro(url: str, nome_produto: str = "") -> dict:
                         "erro": None,
                     }
         res["ofertas_encontradas"] = ofertas
+
+    hist_web = []
+    if buscar_historico_web and nome_produto:
+        hist_web = buscar_historico_web(nome_produto, serper_api_key=serper_key)
+    res["historico_web"] = hist_web
     return res
 
 
-def executar_busca_ao_vivo(termo: str) -> dict:
+def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
     serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
     serpapi_key = obter_secret("SERPAPI_KEY")
 
     sig = inspect.signature(buscar_precos_web)
     if "serper_api_key" in sig.parameters:
-        res = buscar_precos_web(
-            termo,
-            serper_api_key=serper_key,
-            serpapi_key=serpapi_key,
-        )
+        kwargs = {
+            "serper_api_key": serper_key,
+            "serpapi_key": serpapi_key,
+        }
+        if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
+            kwargs["imagem_referencia_url"] = imagem_referencia_url
+        res = buscar_precos_web(termo, **kwargs)
         if "grupos" in res:
             return res
 
@@ -208,8 +232,6 @@ def executar_busca_ao_vivo(termo: str) -> dict:
                         "loja": item.get("source") or "Google Shopping",
                         "url": link,
                         "imagem_url": img,
-                        "frete": item.get("delivery") or "",
-                        "pagamento": "",
                         "fonte": "Google Shopping",
                     }
                 )
@@ -348,34 +370,24 @@ def render_metricas_2x2(stats: dict) -> None:
     )
 
 
-def render_lista_ofertas_ao_vivo(ofertas: list, cep_usuario: str) -> None:
+def render_lista_ofertas_ao_vivo(ofertas: list) -> None:
     if not ofertas:
         return
-    st.markdown(f"**Lojas encontradas ao vivo (CEP referência: `{cep_usuario}`):**")
+    st.markdown("**Lojas vendendo este produto agora:**")
     for of in ofertas:
-        frete_info = of.get("frete") or f"Calcular para CEP {cep_usuario} na loja"
-        pag_info = of.get("pagamento") or "Conferir parcelamento e Pix na loja"
         with st.container(border=True):
-            st.markdown(
-                f"**{of['loja']}** · **{formatar_brl(of['preco'])}**  \n"
-                f"<span style='font-size:0.84rem;opacity:0.85;'>"
-                f"🚚 {html.escape(frete_info)} · 💳 {html.escape(pag_info)}"
-                f"</span>",
-                unsafe_allow_html=True,
-            )
-            st.link_button("🔗 Abrir Loja (Frete e Parcelamento)", of["url"], use_container_width=True)
+            c_txt, c_btn = st.columns([3, 2])
+            with c_txt:
+                sim_txt = f" · 🖼️ {of['similaridade_visual']}% similar" if of.get("similaridade_visual") else ""
+                st.markdown(f"**{of['loja']}** · **{formatar_brl(of['preco'])}**")
+                st.caption(f"Fonte: {of.get('fonte', of['loja'])}{sim_txt}")
+            with c_btn:
+                rotulo = "🔗 Ver no Google" if "google.com" in of.get("url", "") else "🔗 Ir para a Loja"
+                st.link_button(rotulo, of["url"], use_container_width=True)
 
 
-# --- SIDEBAR: Cadastro, CEP e ações rápidas ---
+# --- SIDEBAR: Cadastro e ações rápidas ---
 with st.sidebar:
-    st.header("📍 Seu CEP")
-    cep_usuario = st.text_input(
-        "CEP para consulta de frete",
-        value=st.session_state.get("cep_usuario", DEFAULT_CEP),
-    )
-    st.session_state["cep_usuario"] = cep_usuario
-
-    st.divider()
     st.header("➕ Novo Produto")
     with st.form("form_novo_produto", clear_on_submit=True):
         nome_input = st.text_input("Nome do produto", placeholder="Ex: SSD NVMe 1TB")
@@ -400,8 +412,12 @@ with st.sidebar:
                 img_final = img_input.strip()
 
                 if checar_agora:
-                    with st.spinner("Consultando preço e foto ao vivo..."):
-                        res_url = checar_e_atualizar_media_seguro(url_input, nome_produto=nome_input)
+                    with st.spinner("Consultando preço, foto e histórico na web..."):
+                        res_url = checar_e_atualizar_media_seguro(
+                            url_input,
+                            nome_produto=nome_input,
+                            imagem_referencia_url=img_final,
+                        )
                     if not img_final and res_url.get("imagem_url"):
                         img_final = res_url["imagem_url"]
 
@@ -414,6 +430,14 @@ with st.sidebar:
                 )
 
                 if checar_agora and res_url:
+                    for hw in res_url.get("historico_web", []):
+                        registrar_preco_seguro(
+                            pid,
+                            hw["preco"],
+                            fonte=hw["fonte"],
+                            url_oferta=hw["url"],
+                            coletado_em=hw["data"],
+                        )
                     if res_url["sucesso"]:
                         registrar_preco_seguro(
                             pid,
@@ -440,9 +464,21 @@ with st.sidebar:
             falhas = 0
             progresso = st.progress(0)
             for idx, prod in enumerate(produtos):
-                res = checar_e_atualizar_media_seguro(prod["url"], nome_produto=prod["nome"])
+                res = checar_e_atualizar_media_seguro(
+                    prod["url"],
+                    nome_produto=prod["nome"],
+                    imagem_referencia_url=prod.get("imagem_url", ""),
+                )
                 if res.get("imagem_url") and not prod.get("imagem_url"):
                     atualizar_imagem_seguro(prod["id"], res["imagem_url"])
+                for hw in res.get("historico_web", []):
+                    registrar_preco_seguro(
+                        prod["id"],
+                        hw["preco"],
+                        fonte=hw["fonte"],
+                        url_oferta=hw["url"],
+                        coletado_em=hw["data"],
+                    )
                 if res["sucesso"]:
                     registrar_preco_seguro(
                         prod["id"],
@@ -504,12 +540,25 @@ with tab_painel:
                 if aberto:
                     stats = calcular_estatisticas(p["id"])
 
-                    # Botão único para Checar Ao Vivo + Atualizar Média, e botão Excluir (sem vazar da caixa)
                     if st.button("🔄 Checar Ao Vivo e Atualizar Média", key=f"chk_{p['id']}", use_container_width=True):
-                        with st.spinner("Consultando lojas e atualizando média..."):
-                            res = checar_e_atualizar_media_seguro(p["url"], nome_produto=p["nome"])
+                        with st.spinner("Comparando foto, lojas ao vivo e histórico na web..."):
+                            res = checar_e_atualizar_media_seguro(
+                                p["url"],
+                                nome_produto=p["nome"],
+                                imagem_referencia_url=img_final,
+                            )
                         if res.get("imagem_url") and not img_final:
                             atualizar_imagem_seguro(p["id"], res["imagem_url"])
+
+                        for hw in res.get("historico_web", []):
+                            registrar_preco_seguro(
+                                p["id"],
+                                hw["preco"],
+                                fonte=hw["fonte"],
+                                url_oferta=hw["url"],
+                                coletado_em=hw["data"],
+                            )
+
                         ofertas_enc = res.get("ofertas_encontradas", [])
                         if ofertas_enc:
                             st.session_state[f"ofertas_ao_vivo_{p['id']}"] = ofertas_enc
@@ -520,7 +569,7 @@ with tab_painel:
                                     fonte=of["loja"],
                                     url_oferta=of["url"],
                                 )
-                            st.toast(f"Atualizado! {len(ofertas_enc)} oferta(s) encontrada(s).")
+                            st.toast(f"Atualizado! {len(ofertas_enc)} loja(s) validada(s).")
                             st.rerun()
                         elif res["sucesso"]:
                             registrar_preco_seguro(
@@ -552,26 +601,38 @@ with tab_painel:
                     ofertas_salvas = st.session_state.get(f"ofertas_ao_vivo_{p['id']}", [])
                     if ofertas_salvas:
                         st.divider()
-                        render_lista_ofertas_ao_vivo(ofertas_salvas, cep_usuario)
+                        render_lista_ofertas_ao_vivo(ofertas_salvas)
 
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços por Produto")
-    st.caption("Consulta Google Shopping, Shopee, Mercado Livre, Amazon, Magalu, KaBuM, Buscapé e Zoom com alta precisão pelo nome.")
+    st.caption("Consulta marketplaces com alta precisão pelo nome e compara visualmente com a foto de referência.")
+
+    produtos_existentes = listar_produtos()
+    opcoes_ref = {"Nenhuma (busca normal)": ""}
+    for prod in produtos_existentes:
+        if prod.get("imagem_url"):
+            opcoes_ref[f"Foto de: {prod['nome'][:45]}"] = prod["imagem_url"]
+
+    ref_escolhida = st.selectbox(
+        "Comparar visualmente com a foto de um produto monitorado (opcional):",
+        list(opcoes_ref.keys()),
+    )
+    img_ref_busca = opcoes_ref[ref_escolhida]
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
         termo_busca = st.text_input(
             "O que você quer pesquisar?",
-            placeholder="Ex: Fogão Mueller 5 Bocas Decorato, LG Soundbar S40T...",
+            placeholder="Ex: Demaquilante Bioré, Fogão Mueller 5 Bocas Decorato...",
             label_visibility="collapsed",
         )
     with col_btn:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
 
     if pesquisar and termo_busca.strip():
-        with st.spinner("Buscando ofertas exatas nos marketplaces..."):
-            res_busca = executar_busca_ao_vivo(termo_busca)
+        with st.spinner("Buscando ofertas e comparando imagens nos marketplaces..."):
+            res_busca = executar_busca_ao_vivo(termo_busca, imagem_referencia_url=img_ref_busca)
         st.session_state["ultima_busca"] = res_busca
 
     res_salvo = st.session_state.get("ultima_busca")
@@ -623,8 +684,18 @@ with tab_busca:
                                 fonte=of["loja"],
                                 url_oferta=of["url"],
                             )
+                        if buscar_historico_web:
+                            serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
+                            for hw in buscar_historico_web(grupo["nome"], serper_api_key=serper_key):
+                                registrar_preco_seguro(
+                                    pid,
+                                    hw["preco"],
+                                    fonte=hw["fonte"],
+                                    url_oferta=hw["url"],
+                                    coletado_em=hw["data"],
+                                )
                         st.toast(f"'{grupo['nome'][:35]}' salvo em Produtos Monitorados!")
                         st.rerun()
 
                     with st.expander(f"Ver {qtd_ofertas} oferta(s) de {grupo['nome'][:40]}..."):
-                        render_lista_ofertas_ao_vivo(grupo["ofertas"], cep_usuario)
+                        render_lista_ofertas_ao_vivo(grupo["ofertas"])
