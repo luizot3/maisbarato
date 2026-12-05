@@ -13,6 +13,12 @@ def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
     return conn
 
 
+def _garantir_coluna(conn: sqlite3.Connection, tabela: str, coluna: str, definicao: str) -> None:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({tabela})").fetchall()}
+    if coluna not in cols:
+        conn.execute(f"ALTER TABLE {tabela} ADD COLUMN {coluna} {definicao};")
+
+
 def init_db(db_path: Path = DB_PATH) -> None:
     with get_connection(db_path) as conn:
         conn.executescript(
@@ -23,6 +29,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 url TEXT NOT NULL,
                 loja TEXT DEFAULT '',
                 preco_alvo REAL,
+                imagem_url TEXT DEFAULT '',
                 criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
 
@@ -31,12 +38,16 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 produto_id INTEGER NOT NULL,
                 preco REAL NOT NULL,
                 fonte TEXT DEFAULT 'Web Scraping',
+                url_oferta TEXT DEFAULT '',
                 moeda TEXT DEFAULT 'BRL',
                 coletado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (produto_id) REFERENCES produtos (id) ON DELETE CASCADE
             );
             """
         )
+        # Migrações seguras para bancos já existentes
+        _garantir_coluna(conn, "produtos", "imagem_url", "TEXT DEFAULT ''")
+        _garantir_coluna(conn, "historico_precos", "url_oferta", "TEXT DEFAULT ''")
 
 
 def adicionar_produto(
@@ -44,17 +55,44 @@ def adicionar_produto(
     url: str,
     loja: str = "",
     preco_alvo: Optional[float] = None,
+    imagem_url: str = "",
     db_path: Path = DB_PATH,
 ) -> int:
+    """
+    Adiciona um produto ou agrupa em um produto já existente com o mesmo nome.
+    """
+    nome_limpo = " ".join(nome.strip().split())
     with get_connection(db_path) as conn:
+        existente = conn.execute(
+            "SELECT id, imagem_url FROM produtos WHERE LOWER(TRIM(nome)) = LOWER(?)",
+            (nome_limpo,),
+        ).fetchone()
+        if existente:
+            if imagem_url and not existente["imagem_url"]:
+                conn.execute(
+                    "UPDATE produtos SET imagem_url = ? WHERE id = ?",
+                    (imagem_url.strip(), existente["id"]),
+                )
+            return existente["id"]
+
         cursor = conn.execute(
             """
-            INSERT INTO produtos (nome, url, loja, preco_alvo)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO produtos (nome, url, loja, preco_alvo, imagem_url)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (nome.strip(), url.strip(), loja.strip(), preco_alvo),
+            (nome_limpo, url.strip(), loja.strip(), preco_alvo, imagem_url.strip()),
         )
         return cursor.lastrowid
+
+
+def atualizar_imagem_produto(produto_id: int, imagem_url: str, db_path: Path = DB_PATH) -> None:
+    if not imagem_url:
+        return
+    with get_connection(db_path) as conn:
+        conn.execute(
+            "UPDATE produtos SET imagem_url = ? WHERE id = ?",
+            (imagem_url.strip(), produto_id),
+        )
 
 
 def listar_produtos(db_path: Path = DB_PATH) -> List[Dict]:
@@ -69,7 +107,13 @@ def listar_produtos(db_path: Path = DB_PATH) -> List[Dict]:
                     LIMIT 1) AS ultimo_preco,
                    (SELECT AVG(h.preco)
                     FROM historico_precos h
-                    WHERE h.produto_id = p.id) AS media_historica
+                    WHERE h.produto_id = p.id) AS media_historica,
+                   (SELECT MIN(h.preco)
+                    FROM historico_precos h
+                    WHERE h.produto_id = p.id) AS menor_preco,
+                   (SELECT COUNT(*)
+                    FROM historico_precos h
+                    WHERE h.produto_id = p.id) AS total_registros
             FROM produtos p
             ORDER BY p.criado_em DESC, p.id DESC
             """
@@ -86,6 +130,7 @@ def registrar_preco(
     produto_id: int,
     preco: float,
     fonte: str = "Web Scraping",
+    url_oferta: str = "",
     coletado_em: Optional[str] = None,
     db_path: Path = DB_PATH,
 ) -> int:
@@ -93,10 +138,10 @@ def registrar_preco(
     with get_connection(db_path) as conn:
         cursor = conn.execute(
             """
-            INSERT INTO historico_precos (produto_id, preco, fonte, coletado_em)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO historico_precos (produto_id, preco, fonte, url_oferta, coletado_em)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (produto_id, round(float(preco), 2), fonte, timestamp),
+            (produto_id, round(float(preco), 2), fonte, url_oferta.strip(), timestamp),
         )
         return cursor.lastrowid
 
@@ -105,7 +150,7 @@ def obter_historico(produto_id: int, db_path: Path = DB_PATH) -> List[Dict]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
-            SELECT id, produto_id, preco, fonte, moeda, coletado_em
+            SELECT id, produto_id, preco, fonte, url_oferta, moeda, coletado_em
             FROM historico_precos
             WHERE produto_id = ?
             ORDER BY coletado_em ASC, id ASC
@@ -176,16 +221,30 @@ def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
         {
             "nome": "Fone de Ouvido Bluetooth WH-1000XM5 (Exemplo)",
             "url": "https://www.exemplo.com.br/fone-wh1000xm5",
-            "loja": "Loja Exemplo",
+            "loja": "Várias lojas",
             "preco_alvo": 1850.00,
-            "precos": [2199.90, 2149.00, 2050.00, 1980.00, 1899.90, 1829.00],
+            "precos": [
+                (2199.90, "Loja A"),
+                (2149.00, "Loja B"),
+                (2050.00, "Loja A"),
+                (1980.00, "Loja C"),
+                (1899.90, "Loja B"),
+                (1829.00, "Loja A"),
+            ],
         },
         {
-            "nome": "Monitor Gamer 27\" IPS 144Hz (Exemplo)",
+            "nome": 'Monitor Gamer 27" IPS 144Hz (Exemplo)',
             "url": "https://www.exemplo.com.br/monitor-27-144hz",
-            "loja": "Loja Exemplo",
+            "loja": "Várias lojas",
             "preco_alvo": 1100.00,
-            "precos": [1299.00, 1249.90, 1289.00, 1199.00, 1149.00, 1179.00],
+            "precos": [
+                (1299.00, "Loja A"),
+                (1249.90, "Loja B"),
+                (1289.00, "Loja A"),
+                (1199.00, "Loja C"),
+                (1149.00, "Loja B"),
+                (1179.00, "Loja A"),
+            ],
         },
     ]
 
@@ -199,14 +258,14 @@ def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
             db_path=db_path,
         )
         total = len(item["precos"])
-        for idx, preco in enumerate(item["precos"]):
+        for idx, (preco, fonte) in enumerate(item["precos"]):
             data_reg = (agora - timedelta(days=(total - idx) * 3)).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
             registrar_preco(
                 produto_id=pid,
                 preco=preco,
-                fonte="Dados de Exemplo",
+                fonte=fonte,
                 coletado_em=data_reg,
                 db_path=db_path,
             )
