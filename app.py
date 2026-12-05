@@ -32,59 +32,96 @@ init_db()
 
 DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
 
+# Visual escuro estilizado inspirado no app do Nubank (roxo vibrante + contrastes limpos)
 st.markdown(
     """
     <style>
+    .stApp {
+        background: radial-gradient(circle at top right, #1D1030 0%, #0D0A14 48%, #09070E 100%);
+        color: #F5F3FF;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        background: linear-gradient(145deg, rgba(30, 22, 48, 0.92), rgba(20, 15, 32, 0.96));
+        border: 1px solid rgba(168, 85, 247, 0.28) !important;
+        border-radius: 16px !important;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    }
+    .stButton > button, .stLinkButton > a {
+        border-radius: 999px !important;
+        border: 1px solid rgba(168, 85, 247, 0.45) !important;
+        background: linear-gradient(90deg, rgba(138, 5, 190, 0.25), rgba(168, 85, 247, 0.18)) !important;
+        color: #F5F3FF !important;
+        font-weight: 600 !important;
+        transition: all 0.2s ease;
+    }
+    .stButton > button:hover, .stLinkButton > a:hover {
+        background: linear-gradient(90deg, #8A05BE, #A855F7) !important;
+        border-color: #C084FC !important;
+        color: #FFFFFF !important;
+    }
     .grid-2x2 {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 8px;
-        margin: 8px 0 6px 0;
+        gap: 10px;
+        margin: 10px 0 6px 0;
     }
     .metric-card {
-        background: rgba(128, 128, 128, 0.10);
-        border: 1px solid rgba(128, 128, 128, 0.22);
-        border-radius: 10px;
-        padding: 10px 12px;
+        background: rgba(138, 5, 190, 0.12);
+        border: 1px solid rgba(168, 85, 247, 0.30);
+        border-radius: 14px;
+        padding: 12px 14px;
     }
     .metric-label {
         font-size: 0.78rem;
-        opacity: 0.78;
-        margin-bottom: 2px;
+        color: #C4B5FD;
+        margin-bottom: 3px;
     }
     .metric-val {
-        font-size: 1.15rem;
+        font-size: 1.2rem;
         font-weight: 700;
+        color: #FFFFFF;
         line-height: 1.2;
     }
     .metric-sub {
         font-size: 0.74rem;
-        opacity: 0.72;
+        color: #DDD6FE;
+        opacity: 0.85;
         margin-top: 4px;
     }
     .badge-oportunidade {
         display: inline-block;
-        font-size: 0.74rem;
-        font-weight: 600;
-        padding: 2px 8px;
+        font-size: 0.73rem;
+        font-weight: 700;
+        padding: 2px 9px;
         border-radius: 999px;
         margin-left: 6px;
         vertical-align: middle;
     }
     .badge-bom {
-        background: rgba(46, 204, 113, 0.18);
-        color: #2ecc71;
-        border: 1px solid rgba(46, 204, 113, 0.4);
+        background: rgba(16, 185, 129, 0.20);
+        color: #34D399;
+        border: 1px solid rgba(52, 211, 153, 0.45);
     }
     .badge-caro {
-        background: rgba(231, 76, 60, 0.18);
-        color: #ff6b6b;
-        border: 1px solid rgba(231, 76, 60, 0.4);
+        background: rgba(244, 63, 94, 0.20);
+        color: #FB7185;
+        border: 1px solid rgba(251, 113, 133, 0.45);
     }
     .badge-neutro {
-        background: rgba(149, 165, 166, 0.18);
-        color: #b2bec3;
-        border: 1px solid rgba(149, 165, 166, 0.35);
+        background: rgba(168, 85, 247, 0.22);
+        color: #DDD6FE;
+        border: 1px solid rgba(192, 132, 252, 0.45);
+    }
+    .badge-nota {
+        display: inline-block;
+        font-size: 0.74rem;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: rgba(251, 191, 36, 0.16);
+        color: #FCD34D;
+        border: 1px solid rgba(252, 211, 77, 0.4);
+        margin-right: 6px;
     }
     </style>
     """,
@@ -238,7 +275,7 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
                 )
         resultados.sort(key=lambda x: x["preco"])
         if not resultados:
-            return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "erro": "Nenhuma oferta encontrada."}
+            return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "generica": False, "erro": "Nenhuma oferta encontrada."}
 
         grupos_map = {}
         for of in resultados:
@@ -275,10 +312,11 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
             "resultados": resultados,
             "grupos": grupos,
             "fontes_ativas": ["Google Shopping"],
+            "generica": False,
             "erro": None,
         }
     except requests.RequestException as exc:
-        return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "erro": f"Erro ao consultar: {exc}"}
+        return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "generica": False, "erro": f"Erro ao consultar: {exc}"}
 
 
 def calcular_badge_html(atual, media) -> str:
@@ -296,8 +334,9 @@ def render_cabecalho_produto(
     nome: str,
     subtitulo: str = "",
     imagem_url: str = "",
-    tamanho: int = 54,
+    tamanho: int = 56,
     badge_html: str = "",
+    extra_badge_html: str = "",
 ) -> None:
     nome_seg = html.escape(nome)
     sub_seg = html.escape(subtitulo) if subtitulo else ""
@@ -307,28 +346,29 @@ def render_cabecalho_produto(
         bloco_img = (
             f"<img src='{img_seg}' alt='{nome_seg}' "
             f"style='width:{tamanho}px;height:{tamanho}px;object-fit:contain;"
-            "border-radius:8px;background:#ffffff;padding:2px;flex-shrink:0;"
-            "border:1px solid rgba(128,128,128,0.25);'/>"
+            "border-radius:12px;background:#ffffff;padding:3px;flex-shrink:0;"
+            "border:1px solid rgba(168,85,247,0.4);'/>"
         )
     else:
         bloco_img = (
-            f"<div style='width:{tamanho}px;height:{tamanho}px;border-radius:8px;"
-            "background:rgba(128,128,128,0.15);display:flex;align-items:center;"
-            "justify-content:center;font-size:22px;flex-shrink:0;'>🏷️</div>"
+            f"<div style='width:{tamanho}px;height:{tamanho}px;border-radius:12px;"
+            "background:rgba(138,5,190,0.22);display:flex;align-items:center;"
+            "justify-content:center;font-size:22px;flex-shrink:0;"
+            "border:1px solid rgba(168,85,247,0.35);'>🏷️</div>"
         )
 
     sub_html = (
-        f"<div style='font-size:0.86rem;opacity:0.85;margin-top:3px;'>{sub_seg}{badge_html}</div>"
-        if (sub_seg or badge_html)
+        f"<div style='font-size:0.86rem;color:#DDD6FE;margin-top:4px;'>{extra_badge_html}{sub_seg}{badge_html}</div>"
+        if (sub_seg or badge_html or extra_badge_html)
         else ""
     )
 
     st.markdown(
         f"""
-        <div style="display:flex;align-items:center;gap:12px;margin-bottom:6px;">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:8px;">
             {bloco_img}
             <div style="min-width:0;">
-                <div style="font-weight:700;font-size:1.02rem;line-height:1.25;">{nome_seg}</div>
+                <div style="font-weight:700;font-size:1.04rem;color:#FFFFFF;line-height:1.25;">{nome_seg}</div>
                 {sub_html}
             </div>
         </div>
@@ -385,24 +425,23 @@ def _render_cards_ofertas(ofertas: list) -> None:
                 st.link_button(rotulo, of["url"], use_container_width=True)
 
 
-def render_lista_ofertas_separadas(ofertas: list) -> None:
+def render_lista_ofertas_expansiveis(ofertas: list, chave_prefixo: str = "") -> None:
+    """Separa Lojas Online e Lojas Físicas (Irati/PR) em abas retráteis (abrir e fechar)."""
     if not ofertas:
         return
     online = [o for o in ofertas if o.get("tipo_loja", "online") == "online"]
     fisicas = [o for o in ofertas if o.get("tipo_loja") == "fisica"]
 
-    if online and fisicas:
-        t_on, t_fis = st.tabs([f"🛒 Lojas Online ({len(online)})", f"🏬 Lojas Físicas ({len(fisicas)})"])
-        with t_on:
+    if online:
+        with st.expander(f"🛒 Lojas Online ({len(online)})", expanded=False):
             _render_cards_ofertas(online)
-        with t_fis:
+
+    if fisicas:
+        with st.expander(f"🏬 Lojas Físicas em Irati - PR ({len(fisicas)})", expanded=False):
             _render_cards_ofertas(fisicas)
-    elif online:
-        st.markdown(f"**🛒 Lojas Online ({len(online)}):**")
-        _render_cards_ofertas(online)
     else:
-        st.markdown(f"**🏬 Lojas Físicas ({len(fisicas)}):**")
-        _render_cards_ofertas(fisicas)
+        with st.expander("🏬 Lojas Físicas em Irati - PR (0)", expanded=False):
+            st.caption("Nenhuma oferta encontrada nas lojas físicas cadastradas de Irati - PR para este item.")
 
 
 # --- SIDEBAR: Cadastro e ações rápidas ---
@@ -521,7 +560,7 @@ with st.sidebar:
 
 
 # --- CONTEÚDO PRINCIPAL ---
-st.title("🏷️ Rastreador e Comparador de Preços")
+st.title("🏷️ Rastreador de Preços")
 
 tab_painel, tab_busca = st.tabs(["📊 Produtos Monitorados", "🔍 Busca ao Vivo"])
 
@@ -549,7 +588,7 @@ with tab_painel:
             with st.container(border=True):
                 preco_resumo = formatar_brl(atual) if atual is not None else "Sem preço"
                 badge_card = calcular_badge_html(atual, media)
-                render_cabecalho_produto(p["nome"], preco_resumo, img_final, tamanho=52, badge_html=badge_card)
+                render_cabecalho_produto(p["nome"], preco_resumo, img_final, tamanho=54, badge_html=badge_card)
 
                 label_btn = "🔼 Recolher" if aberto else "🔽 Ver detalhes"
                 if st.button(label_btn, key=f"toggle_{p['id']}", use_container_width=True):
@@ -560,7 +599,7 @@ with tab_painel:
                     stats = calcular_estatisticas(p["id"])
 
                     if st.button("🔄 Checar Ao Vivo e Atualizar Média", key=f"chk_{p['id']}", use_container_width=True):
-                        with st.spinner("Consultando lojas ao vivo e histórico na web..."):
+                        with st.spinner("Consultando lojas online, Irati/PR e histórico na web..."):
                             res = checar_e_atualizar_media_seguro(
                                 p["url"],
                                 nome_produto=p["nome"],
@@ -620,25 +659,25 @@ with tab_painel:
                     ofertas_salvas = st.session_state.get(f"ofertas_ao_vivo_{p['id']}", [])
                     if ofertas_salvas:
                         st.divider()
-                        render_lista_ofertas_separadas(ofertas_salvas)
+                        render_lista_ofertas_expansiveis(ofertas_salvas, chave_prefixo=f"p_{p['id']}")
 
 
 with tab_busca:
-    st.subheader("Buscar e Comparar Preços por Produto")
-    st.caption("Resultados filtrados automaticamente pelo nome e imagem, separados entre lojas online e lojas físicas.")
+    st.subheader("Buscar e Comparar Preços")
+    st.caption("Buscas genéricas priorizam os mais vendidos e melhores avaliados; lojas físicas consideram apenas Irati - PR.")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
         termo_busca = st.text_input(
             "O que você quer pesquisar?",
-            placeholder="Ex: Demaquilante Bioré, Fogão Mueller 5 Bocas Decorato...",
+            placeholder="Ex: kit meias cano curto, Demaquilante Bioré...",
             label_visibility="collapsed",
         )
     with col_btn:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
 
     if pesquisar and termo_busca.strip():
-        with st.spinner("Buscando e validando ofertas nos marketplaces..."):
+        with st.spinner("Buscando mais vendidos, avaliações e lojas em Irati/PR..."):
             res_busca = executar_busca_ao_vivo(termo_busca)
         st.session_state["ultima_busca"] = res_busca
 
@@ -648,29 +687,34 @@ with tab_busca:
             st.warning(res_salvo["erro"])
         else:
             grupos = res_salvo.get("grupos", [])
-            fontes_str = ", ".join(res_salvo.get("fontes_ativas", []))
-            st.success(
-                f"{len(grupos)} produto(s) agrupado(s) ({len(res_salvo['resultados'])} ofertas) · "
-                f"Fontes: {fontes_str}"
-            )
+            eh_gen = res_salvo.get("generica", False)
+            aviso_ord = "Ordenado por melhores avaliações e popularidade" if eh_gen else "Ordenado por menor preço"
+            st.success(f"{len(grupos)} produto(s) encontrado(s) · {aviso_ord}")
 
             for idx, grupo in enumerate(grupos):
                 melhor_oferta = grupo["ofertas"][0]
-                qtd_ofertas = len(grupo["ofertas"])
                 qtd_on = len(grupo.get("ofertas_online", []))
                 qtd_fis = len(grupo.get("ofertas_fisicas", []))
+
+                extra_badge = ""
+                if grupo.get("nota"):
+                    aval_txt = f" ({grupo['avaliacoes']})" if grupo.get("avaliacoes") else ""
+                    extra_badge = f"<span class='badge-nota'>⭐ {grupo['nota']}{aval_txt}</span>"
+                elif grupo.get("recomendado"):
+                    extra_badge = "<span class='badge-nota'>🏆 Popular</span>"
 
                 with st.container(border=True):
                     subtitulo_grp = (
                         f"A partir de {formatar_brl(grupo['menor_preco'])} · "
                         f"Média: {formatar_brl(grupo['media_ofertas'])} · "
-                        f"{qtd_on} online / {qtd_fis} física(s)"
+                        f"{qtd_on} online / {qtd_fis} Irati-PR"
                     )
                     render_cabecalho_produto(
                         grupo["nome"],
                         subtitulo_grp,
                         grupo.get("imagem_url", ""),
                         tamanho=58,
+                        extra_badge_html=extra_badge,
                     )
 
                     if st.button("➕ Monitorar Produto e Ofertas", key=f"mon_grp_{idx}", use_container_width=True):
@@ -706,5 +750,4 @@ with tab_busca:
                         st.toast(f"'{grupo['nome'][:35]}' salvo em Produtos Monitorados!")
                         st.rerun()
 
-                    with st.expander(f"Ver {qtd_ofertas} oferta(s) de {grupo['nome'][:40]}..."):
-                        render_lista_ofertas_separadas(grupo["ofertas"])
+                    render_lista_ofertas_expansiveis(grupo["ofertas"], chave_prefixo=f"g_{idx}")

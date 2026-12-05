@@ -26,6 +26,19 @@ HEADERS = {
 
 TIMEOUT = 12
 
+# Redes e lojas com unidade física confirmada em Irati - PR
+LOJAS_FISICAS_IRATI_PR = {
+    "magalu": "Magalu (Centro - Irati/PR)",
+    "magazine luiza": "Magazine Luiza (Centro - Irati/PR)",
+    "lojas mm": "Lojas MM (Centro - Irati/PR)",
+    "nissei": "Farmácias Nissei (Centro - Irati/PR)",
+    "poupa preco": "Farmácia Poupa Preço (Vila São João - Irati/PR)",
+    "muffato": "Grupo Muffato / Max (Irati/PR)",
+    "superpao": "Superpão (Irati/PR)",
+    "ivasko": "Grupo Ivasko (Irati/PR)",
+    "boticario": "O Boticário (Irati/PR)",
+}
+
 
 def limpar_preco(valor_str: str) -> Optional[float]:
     if not valor_str:
@@ -48,30 +61,33 @@ def limpar_preco(valor_str: str) -> Optional[float]:
     return None
 
 
-def classificar_tipo_loja(loja: str, url: str = "", texto_extra: str = "") -> str:
+def classificar_tipo_loja_irati(loja: str, url: str = "", texto_extra: str = "", forcar_irati: bool = False) -> Tuple[str, str]:
     """
-    Classifica a oferta entre 'fisica' (redes com loja física/retirada ou indicação presencial)
-    e 'online' (marketplaces e lojas exclusivamente online).
+    Classifica uma oferta como 'fisica' APENAS se corresponder a lojas com presença física
+    em Irati - PR (ou resultado local de Irati/PR); todas as demais ficam como 'online'.
+    Retorna (tipo_loja, nome_loja_formatado).
     """
     loja_low = (loja or "").lower()
     url_low = (url or "").lower()
     extra_low = (texto_extra or "").lower()
 
-    if any(p in extra_low for p in ("retire na loja", "retirada", "loja física", "loja fisica", "perto de você", "em estoque na loja")):
-        return "fisica"
+    for chave, rotulo in LOJAS_FISICAS_IRATI_PR.items():
+        if chave in loja_low or chave.replace(" ", "") in url_low:
+            return "fisica", rotulo
 
-    redes_fisicas = (
-        "magalu", "magazine luiza", "casas bahia", "ponto", "extra", "carrefour",
-        "havan", "kalunga", "fast shop", "leroy merlin", "telhanorte", "riachuelo",
-        "renner", "c&a", "marisa", "drogasil", "drogaraia", "pague menos",
-        "drogarias pacheco", "panvel", "nissei", "condor", "muffato", "assai",
-        "atacadao", "americanas", "pernambucanas", "colombo", "gazim", "bemol",
-        "polishop", "centauro", "decathlon", "boticario", "natura",
-    )
-    if any(r in loja_low or r.replace(" ", "") in url_low for r in redes_fisicas):
-        return "fisica"
+    if forcar_irati or ("irati" in extra_low and ("pr" in extra_low or "parana" in extra_low or "paraná" in extra_low)):
+        return "fisica", f"{loja} (Irati/PR)"
 
-    return "online"
+    return "online", loja
+
+
+def eh_busca_generica(termo: str) -> bool:
+    """
+    Identifica buscas genéricas (ex: 'kit meias cano curto', sem modelo específico ou números).
+    """
+    tokens = _normalizar_tokens(termo)
+    modelos = _extrair_codigos_modelo(tokens)
+    return len(modelos) == 0 and len(tokens) <= 5
 
 
 def _baixar_imagem(url: str) -> Optional[Image.Image]:
@@ -124,10 +140,6 @@ def filtrar_por_similaridade_visual(
     imagem_referencia_url: str = "",
     limiar: float = 0.56,
 ) -> List[Dict]:
-    """
-    Usa comparação visual automatizada: se houver imagem de referência (do produto monitorado
-    ou da oferta principal da busca), filtra resultados visualmente divergentes em segundo plano.
-    """
     if not ofertas:
         return ofertas
 
@@ -297,7 +309,7 @@ def _extrair_preco_scripts_json(html_text: str) -> Optional[float]:
 
 def _normalizar_tokens(nome: str) -> set:
     texto = unicodedata.normalize("NFKD", nome.lower()).encode("ascii", "ignore").decode("ascii")
-    texto = re.sub(r"(\d+)\s+(g|kg|ml|l|w|gb|tb|pol|un|unidades|bocas)\b", r"\1\2", texto)
+    texto = re.sub(r"(\d+)\s+(g|kg|ml|l|w|gb|tb|pol|un|unidades|bocas|pares)\b", r"\1\2", texto)
     texto = re.sub(r"[^a-z0-9\s]", " ", texto)
 
     sinonimos = {
@@ -310,6 +322,7 @@ def _normalizar_tokens(nome: str) -> set:
         "bluetooth": "bt",
         "unidade": "un",
         "unidades": "un",
+        "meias": "meia",
     }
     stop = {
         "de", "da", "do", "dos", "das", "com", "para", "e", "em",
@@ -360,7 +373,7 @@ def filtrar_por_relevancia(termo: str, ofertas: List[Dict], precisao_minima: flo
     return filtradas
 
 
-def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
+def agrupar_ofertas_por_produto(ofertas: List[Dict], ordenar_por_popularidade: bool = False) -> List[Dict]:
     grupos: List[Dict] = []
 
     for oferta in ofertas:
@@ -419,6 +432,16 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
         fontes = sorted({o["fonte"] for o in ofertas_ord})
         ofertas_online = [o for o in ofertas_ord if o.get("tipo_loja", "online") == "online"]
         ofertas_fisicas = [o for o in ofertas_ord if o.get("tipo_loja") == "fisica"]
+
+        notas = [float(o["nota"]) for o in ofertas_ord if o.get("nota")]
+        avaliacoes = [int(o["avaliacoes"]) for o in ofertas_ord if o.get("avaliacoes")]
+        nota_media = round(max(notas), 1) if notas else None
+        total_aval = sum(avaliacoes)
+        recomendado = any(o.get("recomendado_comunidade") for o in ofertas_ord)
+
+        # Score de popularidade/qualidade para buscas genéricas
+        score_pop = (nota_media or 0.0) * math.log10(total_aval + 10) + (2.0 if recomendado else 0.0) + len(ofertas_ord) * 0.5
+
         resultado_final.append(
             {
                 "nome": g["nome"],
@@ -426,6 +449,10 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
                 "menor_preco": min(precos),
                 "maior_preco": max(precos),
                 "media_ofertas": round(sum(precos) / len(precos), 2),
+                "nota": nota_media,
+                "avaliacoes": total_aval,
+                "recomendado": recomendado,
+                "score_popularidade": round(score_pop, 3),
                 "fontes": fontes,
                 "ofertas": ofertas_ord,
                 "ofertas_online": ofertas_online,
@@ -433,7 +460,10 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict]) -> List[Dict]:
             }
         )
 
-    resultado_final.sort(key=lambda x: x["menor_preco"])
+    if ordenar_por_popularidade:
+        resultado_final.sort(key=lambda x: (-x["score_popularidade"], x["menor_preco"]))
+    else:
+        resultado_final.sort(key=lambda x: x["menor_preco"])
     return resultado_final
 
 
@@ -522,14 +552,15 @@ def buscar_preco_url(
 
     ofertas_encontradas: List[Dict] = []
     if preco is not None and not eh_google:
+        tipo_l, nome_l = classificar_tipo_loja_irati(loja or "Loja Principal", url)
         ofertas_encontradas.append(
             {
                 "titulo": nome_produto or titulo or "Oferta Principal",
                 "preco": preco,
-                "loja": loja or "Loja Principal",
+                "loja": nome_l,
                 "url": url,
                 "imagem_url": imagem_url,
-                "tipo_loja": classificar_tipo_loja(loja, url),
+                "tipo_loja": tipo_l,
                 "fonte": "URL Direta",
             }
         )
@@ -586,7 +617,7 @@ def buscar_preco_url(
     }
 
 
-def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 25) -> List[Dict]:
+def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 30) -> List[Dict]:
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
@@ -599,8 +630,10 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
         preco_val = limpar_preco(str(item.get("price", "")))
         link = item.get("link") or ""
         img = item.get("imageUrl") or item.get("thumbnailUrl") or item.get("thumbnail") or ""
-        loja_nome = item.get("source") or urlparse(link).netloc.replace("www.", "")
-        extra = f"{item.get('delivery', '')} {' '.join(str(x) for x in (item.get('extensions') or []))}"
+        loja_bruta = item.get("source") or urlparse(link).netloc.replace("www.", "")
+        tipo_l, loja_nome = classificar_tipo_loja_irati(loja_bruta, link)
+        nota = item.get("rating")
+        avaliacoes = item.get("ratingCount") or 0
         if preco_val and link:
             resultados.append(
                 {
@@ -609,8 +642,92 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
                     "loja": loja_nome,
                     "url": link,
                     "imagem_url": img,
-                    "tipo_loja": classificar_tipo_loja(loja_nome, link, extra),
+                    "tipo_loja": tipo_l,
+                    "nota": nota,
+                    "avaliacoes": avaliacoes,
                     "fonte": "Google Shopping",
+                }
+            )
+    return resultados
+
+
+def _buscar_via_serper_mais_vendidos_comunidade(termo: str, api_key: str) -> List[Dict]:
+    """
+    Para buscas genéricas, pesquisa recomendações, mais vendidos e reviews em comunidades/vídeos
+    e marketplaces (Amazon, Mercado Livre, Shopee, YouTube, Reddit/fóruns).
+    """
+    url = "https://google.serper.dev/search"
+    query = f'"{termo}" ("mais vendido" OR "melhor" OR "custo benefício" OR "avaliações") R$ -site:google.com'
+    payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 15}
+    headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
+    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    resultados: List[Dict] = []
+    for item in data.get("organic", []):
+        link = item.get("link") or ""
+        dominio = urlparse(link).netloc.lower().replace("www.", "")
+        if not link or "google.com" in dominio:
+            continue
+
+        texto = f"{item.get('title', '')} {item.get('snippet', '')}"
+        preco_val = None
+        if item.get("priceRange"):
+            preco_val = limpar_preco(str(item["priceRange"]))
+        if not preco_val:
+            match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
+            if match:
+                preco_val = limpar_preco(match.group(1))
+
+        if preco_val:
+            tipo_l, loja_nome = classificar_tipo_loja_irati(dominio, link, texto)
+            resultados.append(
+                {
+                    "titulo": str(item.get("title", termo)).split(" - ")[0].split(" | ")[0][:100],
+                    "preco": preco_val,
+                    "loja": loja_nome,
+                    "url": link,
+                    "imagem_url": item.get("thumbnailUrl") or "",
+                    "tipo_loja": tipo_l,
+                    "recomendado_comunidade": True,
+                    "fonte": "Mais Vendidos / Comunidade",
+                }
+            )
+    return resultados
+
+
+def _buscar_via_serper_irati_pr(termo: str, api_key: str) -> List[Dict]:
+    """Busca especificamente lojas físicas na cidade de Irati - PR."""
+    url = "https://google.serper.dev/search"
+    query = f'"{termo}" "Irati" "PR" R$ -site:google.com'
+    payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 10}
+    headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
+    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp.raise_for_status()
+    data = resp.json()
+
+    resultados: List[Dict] = []
+    for item in data.get("organic", []):
+        link = item.get("link") or ""
+        dominio = urlparse(link).netloc.lower().replace("www.", "")
+        if not link or "google.com" in dominio:
+            continue
+
+        texto = f"{item.get('title', '')} {item.get('snippet', '')}"
+        match = re.search(r"R\$\s*(\d{1,3}(?:\.\d{3})*,\d{2})", texto)
+        preco_val = limpar_preco(match.group(1)) if match else None
+        if preco_val:
+            _, loja_nome = classificar_tipo_loja_irati(dominio, link, texto, forcar_irati=True)
+            resultados.append(
+                {
+                    "titulo": str(item.get("title", termo)).split(" - ")[0].split(" | ")[0][:100],
+                    "preco": preco_val,
+                    "loja": loja_nome,
+                    "url": link,
+                    "imagem_url": item.get("thumbnailUrl") or "",
+                    "tipo_loja": "fisica",
+                    "fonte": "Loja Física Irati/PR",
                 }
             )
     return resultados
@@ -631,13 +748,6 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
         "shopee.com.br": "Shopee",
         "magazineluiza.com.br": "Magalu",
         "kabum.com.br": "KaBuM!",
-        "drogariaspacheco.com.br": "Drogarias Pacheco",
-        "paguemenos.com.br": "Pague Menos",
-        "drogasil.com.br": "Drogasil",
-        "drogaraia.com.br": "DrogaRaia",
-        "riachuelo.com.br": "Riachuelo",
-        "casasbahia.com.br": "Casas Bahia",
-        "fastshop.com.br": "Fast Shop",
     }
 
     resultados: List[Dict] = []
@@ -647,7 +757,7 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
         if not link or "google.com" in dominio:
             continue
 
-        loja_nome = next((nome for dom, nome in mapa_lojas.items() if dom in dominio), dominio)
+        loja_bruta = next((nome for dom, nome in mapa_lojas.items() if dom in dominio), dominio)
         texto = f"{item.get('title', '')} {item.get('snippet', '')}"
         preco_val = None
         if item.get("priceRange"):
@@ -658,6 +768,7 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
                 preco_val = limpar_preco(match.group(1))
 
         if preco_val:
+            tipo_l, loja_nome = classificar_tipo_loja_irati(loja_bruta, link, texto)
             resultados.append(
                 {
                     "titulo": str(item.get("title", termo)).split(" - ")[0].split(" | ")[0][:100],
@@ -665,41 +776,8 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
                     "loja": loja_nome,
                     "url": link,
                     "imagem_url": item.get("thumbnailUrl") or "",
-                    "tipo_loja": classificar_tipo_loja(loja_nome, link, texto),
-                    "fonte": loja_nome,
-                }
-            )
-    return resultados
-
-
-def _buscar_via_serpapi(termo: str, api_key: str, max_resultados: int) -> List[Dict]:
-    params = {
-        "engine": "google_shopping",
-        "q": termo,
-        "gl": "br",
-        "hl": "pt",
-        "api_key": api_key.strip(),
-    }
-    resp = requests.get("https://serpapi.com/search.json", params=params, timeout=TIMEOUT)
-    resp.raise_for_status()
-    data = resp.json()
-
-    resultados: List[Dict] = []
-    for item in data.get("shopping_results", [])[:max_resultados]:
-        preco_val = item.get("extracted_price") or limpar_preco(str(item.get("price", "")))
-        link = item.get("product_link") or item.get("link") or ""
-        img = item.get("thumbnail") or ""
-        loja_nome = item.get("source") or "Google Shopping"
-        if preco_val and link:
-            resultados.append(
-                {
-                    "titulo": str(item.get("title", termo))[:100],
-                    "preco": round(float(preco_val), 2),
-                    "loja": loja_nome,
-                    "url": link,
-                    "imagem_url": img,
-                    "tipo_loja": classificar_tipo_loja(loja_nome, link, item.get("delivery", "")),
-                    "fonte": "Google Shopping (SerpApi)",
+                    "tipo_loja": tipo_l,
+                    "fonte": loja_bruta,
                 }
             )
     return resultados
@@ -749,72 +827,30 @@ def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]
     return resultados
 
 
-def _buscar_via_comparador_html(termo: str, dominio: str, nome_fonte: str, max_resultados: int) -> List[Dict]:
-    url = f"https://www.{dominio}/search?q={quote_plus(termo)}"
-    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-    if resp.status_code != 200:
-        return []
-
-    soup = BeautifulSoup(resp.text, "html.parser")
-    resultados: List[Dict] = []
-    cards = soup.select("[data-testid='product-card'], article, div[class*='ProductCard']")
-    for card in cards:
-        texto = card.get_text(" ", strip=True)
-        preco_match = re.search(r"R\$\s*\d{1,3}(?:\.\d{3})*,\d{2}", texto)
-        titulo_el = card.select_one("h2, h3, [data-testid='product-card::name']")
-        link_el = card.find("a", href=True)
-        img_el = card.find("img")
-        if not (preco_match and link_el):
-            continue
-        preco_val = limpar_preco(preco_match.group(0))
-        href = link_el["href"]
-        if href.startswith("/"):
-            href = f"https://www.{dominio}{href}"
-        img_url = ""
-        if img_el:
-            img_url = img_el.get("src") or img_el.get("data-src") or ""
-        if preco_val:
-            resultados.append(
-                {
-                    "titulo": (titulo_el.get_text(strip=True) if titulo_el else termo)[:100],
-                    "preco": preco_val,
-                    "loja": nome_fonte,
-                    "url": href,
-                    "imagem_url": img_url,
-                    "tipo_loja": "online",
-                    "fonte": nome_fonte,
-                }
-            )
-        if len(resultados) >= max_resultados:
-            break
-    return resultados
-
-
 def buscar_precos_web(
     termo: str,
-    max_resultados: int = 25,
+    max_resultados: int = 30,
     serper_api_key: Optional[str] = None,
     serpapi_key: Optional[str] = None,
     imagem_referencia_url: str = "",
 ) -> Dict:
     termo = termo.strip()
     if not termo:
-        return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "erro": "Informe um termo de busca."}
+        return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "generica": False, "erro": "Informe um termo de busca."}
 
     serper_key = serper_api_key or os.getenv("SERPER_API_KEY")
-    serp_key = serpapi_key or os.getenv("SERPAPI_KEY")
+    generica = eh_busca_generica(termo)
 
     tarefas = []
     with ThreadPoolExecutor(max_workers=5) as executor:
         if serper_key:
-            tarefas.append(executor.submit(_buscar_via_serper_lojas_diretas, termo, serper_key))
             tarefas.append(executor.submit(_buscar_via_serper_shopping, termo, serper_key, max_resultados))
-        elif serp_key:
-            tarefas.append(executor.submit(_buscar_via_serpapi, termo, serp_key, max_resultados))
+            tarefas.append(executor.submit(_buscar_via_serper_lojas_diretas, termo, serper_key))
+            tarefas.append(executor.submit(_buscar_via_serper_irati_pr, termo, serper_key))
+            if generica:
+                tarefas.append(executor.submit(_buscar_via_serper_mais_vendidos_comunidade, termo, serper_key))
 
-        tarefas.append(executor.submit(_buscar_via_comparador_html, termo, "buscape.com.br", "Buscapé", 8))
-        tarefas.append(executor.submit(_buscar_via_comparador_html, termo, "zoom.com.br", "Zoom", 8))
-        tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 8))
+        tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 10))
 
         resultados_brutos: List[Dict] = []
         for fut in as_completed(tarefas):
@@ -831,14 +867,17 @@ def buscar_precos_web(
             "resultados": [],
             "grupos": [],
             "fontes_ativas": [],
+            "generica": generica,
             "erro": "Nenhuma oferta encontrada para esse termo no momento.",
         }
 
     resultados_brutos.sort(key=lambda x: ("google.com" in x.get("url", ""), x["preco"]))
 
-    resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.85)
+    # Em buscas genéricas (sem marca/modelo), permite diversidade de marcas mantendo todas as palavras do termo
+    limiar_texto = 0.75 if generica else 0.85
+    resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=limiar_texto)
     if not resultados:
-        resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.70)
+        resultados = filtrar_por_relevancia(termo, resultados_brutos, precisao_minima=0.65)
 
     if not resultados:
         return {
@@ -846,14 +885,15 @@ def buscar_precos_web(
             "resultados": [],
             "grupos": [],
             "fontes_ativas": [],
-            "erro": "Nenhum anúncio correspondeu exatamente ao nome pesquisado.",
+            "generica": generica,
+            "erro": "Nenhum anúncio correspondeu exatamente ao termo pesquisado.",
         }
 
-    # Comparação visual automatizada em segundo plano para garantir fidelidade ao produto
-    resultados = filtrar_por_similaridade_visual(resultados, imagem_referencia_url, limiar=0.56)
-    resultados.sort(key=lambda x: x["preco"])
+    if imagem_referencia_url:
+        resultados = filtrar_por_similaridade_visual(resultados, imagem_referencia_url, limiar=0.56)
 
-    grupos = agrupar_ofertas_por_produto(resultados)
+    resultados.sort(key=lambda x: x["preco"])
+    grupos = agrupar_ofertas_por_produto(resultados, ordenar_por_popularidade=generica)
     fontes_ativas = sorted({r["fonte"] for r in resultados})
 
     return {
@@ -861,5 +901,6 @@ def buscar_precos_web(
         "resultados": resultados,
         "grupos": grupos,
         "fontes_ativas": fontes_ativas,
+        "generica": generica,
         "erro": None,
     }
