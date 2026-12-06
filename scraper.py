@@ -1,3 +1,4 @@
+import base64
 import json
 import math
 import os
@@ -81,6 +82,97 @@ def eh_busca_generica(termo: str) -> bool:
     return len(modelos) == 0 and len(tokens) <= 5
 
 
+def _detectar_mime_imagem(img_bytes: bytes) -> str:
+    if img_bytes.startswith(b"\x89PNG"):
+        return "image/png"
+    if img_bytes.startswith(b"RIFF") and b"WEBP" in img_bytes[:16]:
+        return "image/webp"
+    return "image/jpeg"
+
+
+def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
+    """
+    Usa Gemini Vision (2.5 Flash) para identificar marca, modelo e nome exato
+    do produto fotografado pela câmera ou galeria.
+    """
+    if not img_bytes or not gemini_api_key:
+        return {"sucesso": False, "nome": "", "erro": "Chave GEMINI_API_KEY não configurada."}
+
+    mime_type = _detectar_mime_imagem(img_bytes)
+    b64 = base64.b64encode(img_bytes).decode("utf-8")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key.strip()}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": (
+                            "Identifique o produto principal desta foto (marca, modelo, linha e tamanho/capacidade se visível) "
+                            "para pesquisar o preço em lojas brasileiras. Responda APENAS com o nome curto e direto do produto, "
+                            "sem explicações, sem aspas e sem pontuação final."
+                        )
+                    },
+                    {"inline_data": {"mime_type": mime_type, "data": b64}},
+                ]
+            }
+        ]
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        texto = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if not texto:
+            return {"sucesso": False, "nome": "", "erro": "Não foi possível identificar o produto na foto."}
+        return {"sucesso": True, "nome": texto[:100], "erro": None}
+    except requests.RequestException as exc:
+        return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
+
+
+def gerar_dica_compra_ia(termo: str, gemini_api_key: str) -> str:
+    """
+    Para buscas genéricas, gera uma dica objetiva (1-2 frases) sobre marcas/características
+    mais recomendadas e bem avaliadas no mercado brasileiro.
+    """
+    if not termo or not gemini_api_key:
+        return ""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key.strip()}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": (
+                            f"Para quem vai comprar '{termo}' no Brasil, cite em no máximo 2 frases curtas "
+                            "quais marcas ou especificações costumam ter melhor custo-benefício e avaliação dos compradores. "
+                            "Seja direto e sem introduções."
+                        )
+                    }
+                ]
+            }
+        ]
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        return (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+    except Exception:
+        return ""
+
+
 def _baixar_imagem(url: str) -> Optional[Image.Image]:
     if not url or not str(url).startswith(("http://", "https://")):
         return None
@@ -129,16 +221,25 @@ def comparar_imagens(img_a: Image.Image, img_b: Image.Image) -> float:
 def filtrar_por_similaridade_visual(
     ofertas: List[Dict],
     imagem_referencia_url: str = "",
+    imagem_referencia_bytes: Optional[bytes] = None,
     limiar: float = 0.56,
 ) -> List[Dict]:
     if not ofertas:
         return ofertas
 
-    ref_url = imagem_referencia_url or next((o.get("imagem_url", "") for o in ofertas if o.get("imagem_url")), "")
-    if not ref_url:
-        return ofertas
+    img_ref = None
+    if imagem_referencia_bytes:
+        try:
+            img_ref = Image.open(BytesIO(imagem_referencia_bytes)).convert("RGB")
+        except Exception:
+            img_ref = None
 
-    img_ref = _baixar_imagem(ref_url)
+    if img_ref is None:
+        ref_url = imagem_referencia_url or next((o.get("imagem_url", "") for o in ofertas if o.get("imagem_url")), "")
+        if not ref_url:
+            return ofertas
+        img_ref = _baixar_imagem(ref_url)
+
     if img_ref is None:
         return ofertas
 
@@ -827,6 +928,7 @@ def buscar_precos_web(
     serper_api_key: Optional[str] = None,
     serpapi_key: Optional[str] = None,
     imagem_referencia_url: str = "",
+    imagem_referencia_bytes: Optional[bytes] = None,
 ) -> Dict:
     termo = termo.strip()
     if not termo:
@@ -838,7 +940,6 @@ def buscar_precos_web(
     tarefas = []
     with ThreadPoolExecutor(max_workers=6) as executor:
         if serper_key:
-            # Google Shopping como base principal ampliada (até 40 resultados)
             tarefas.append(executor.submit(_buscar_via_serper_shopping, termo, serper_key, max_resultados))
             tarefas.append(executor.submit(_buscar_via_serper_lojas_diretas, termo, serper_key))
             tarefas.append(executor.submit(_buscar_via_serper_irati_pr, termo, serper_key))
@@ -884,8 +985,13 @@ def buscar_precos_web(
             "erro": "Nenhum anúncio correspondeu exatamente ao termo pesquisado.",
         }
 
-    if imagem_referencia_url:
-        resultados = filtrar_por_similaridade_visual(resultados, imagem_referencia_url, limiar=0.56)
+    if imagem_referencia_url or imagem_referencia_bytes:
+        resultados = filtrar_por_similaridade_visual(
+            resultados,
+            imagem_referencia_url=imagem_referencia_url,
+            imagem_referencia_bytes=imagem_referencia_bytes,
+            limiar=0.56,
+        )
 
     resultados.sort(key=lambda x: x["preco"])
     grupos = agrupar_ofertas_por_produto(resultados, ordenar_por_popularidade=generica)

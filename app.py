@@ -22,6 +22,12 @@ try:
 except ImportError:
     buscar_historico_web = None
 
+try:
+    from scraper import gerar_dica_compra_ia, identificar_produto_por_foto
+except ImportError:
+    identificar_produto_por_foto = None
+    gerar_dica_compra_ia = None
+
 st.set_page_config(
     page_title="Rastreador de Preços",
     page_icon="🏷️",
@@ -30,9 +36,10 @@ st.set_page_config(
 
 init_db()
 
+# Chaves padrão embutidas para uso pessoal
 DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
+DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6LI71fkqWISAcOZ-7IPQqmka75pveGfWsp81HPssVgE4A"
 
-# Visual escuro estilizado inspirado no app do Nubank
 st.markdown(
     """
     <style>
@@ -122,6 +129,15 @@ st.markdown(
         color: #FCD34D;
         border: 1px solid rgba(252, 211, 77, 0.4);
         margin-right: 6px;
+    }
+    .dica-ia {
+        background: rgba(138, 5, 190, 0.18);
+        border-left: 4px solid #A855F7;
+        border-radius: 10px;
+        padding: 10px 14px;
+        margin: 8px 0 12px 0;
+        font-size: 0.9rem;
+        color: #EDE9FE;
     }
     </style>
     """,
@@ -231,9 +247,14 @@ def checar_e_atualizar_media_seguro(
     return res
 
 
-def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
+def executar_busca_ao_vivo(
+    termo: str,
+    imagem_referencia_url: str = "",
+    imagem_referencia_bytes: bytes = None,
+) -> dict:
     serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
     serpapi_key = obter_secret("SERPAPI_KEY")
+    gemini_key = obter_secret("GEMINI_API_KEY", DEFAULT_GEMINI_API_KEY)
 
     sig = inspect.signature(buscar_precos_web)
     if "serper_api_key" in sig.parameters:
@@ -243,8 +264,12 @@ def executar_busca_ao_vivo(termo: str, imagem_referencia_url: str = "") -> dict:
         }
         if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
             kwargs["imagem_referencia_url"] = imagem_referencia_url
+        if "imagem_referencia_bytes" in sig.parameters and imagem_referencia_bytes:
+            kwargs["imagem_referencia_bytes"] = imagem_referencia_bytes
         res = buscar_precos_web(termo, **kwargs)
         if "grupos" in res:
+            if res.get("sucesso") and res.get("generica") and gerar_dica_compra_ia and gemini_key:
+                res["dica_ia"] = gerar_dica_compra_ia(termo, gemini_key)
             return res
 
     try:
@@ -676,7 +701,7 @@ with tab_painel:
 
 with tab_busca:
     st.subheader("Buscar e Comparar Preços")
-    st.caption("Base ampliada do Google Shopping + marketplaces + lojas de Irati - PR.")
+    st.caption("Digite o nome ou aponte a câmera para o produto (reconhecimento automático via IA).")
 
     col_q, col_btn = st.columns([4, 1])
     with col_q:
@@ -687,6 +712,31 @@ with tab_busca:
         )
     with col_btn:
         pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
+
+    with st.expander("📷 Buscar pela Câmera / Foto (estilo Google Lens)", expanded=False):
+        foto_cam = st.camera_input("Aponte a câmera para o produto")
+        foto_up = st.file_uploader("Ou envie uma foto da galeria", type=["jpg", "jpeg", "png", "webp"])
+        foto_escolhida = foto_cam or foto_up
+
+        if foto_escolhida is not None:
+            if st.button("📸 Identificar e Buscar Produto da Foto", use_container_width=True):
+                img_bytes = foto_escolhida.getvalue()
+                gemini_key = obter_secret("GEMINI_API_KEY", DEFAULT_GEMINI_API_KEY)
+
+                with st.spinner("Identificando produto pela foto com IA..."):
+                    id_res = identificar_produto_por_foto(img_bytes, gemini_key) if identificar_produto_por_foto else {"sucesso": False, "nome": "", "erro": "Módulo indisponível."}
+
+                if id_res["sucesso"]:
+                    termo_foto = id_res["nome"]
+                    st.toast(f"Identificado: {termo_foto}")
+                    with st.spinner(f"Buscando '{termo_foto}' e comparando com sua foto..."):
+                        res_busca = executar_busca_ao_vivo(termo_foto, imagem_referencia_bytes=img_bytes)
+                    res_busca["termo_identificado"] = termo_foto
+                    st.session_state["ultima_busca"] = res_busca
+                    st.session_state["busca_aberta_idx"] = None
+                    st.rerun()
+                else:
+                    st.warning(id_res["erro"])
 
     if pesquisar and termo_busca.strip():
         with st.spinner("Buscando no Google Shopping, mais vendidos e lojas em Irati/PR..."):
@@ -701,8 +751,18 @@ with tab_busca:
         else:
             grupos = res_salvo.get("grupos", [])
             eh_gen = res_salvo.get("generica", False)
+            termo_id = res_salvo.get("termo_identificado")
             aviso_ord = "Ordenado por melhores avaliações e mais vendidos" if eh_gen else "Ordenado por menor preço"
-            st.success(f"{len(grupos)} produto(s) · {aviso_ord}")
+            if termo_id:
+                st.success(f"📷 Produto identificado: **{termo_id}** · {len(grupos)} resultado(s)")
+            else:
+                st.success(f"{len(grupos)} produto(s) · {aviso_ord}")
+
+            if res_salvo.get("dica_ia"):
+                st.markdown(
+                    f"<div class='dica-ia'><strong>💡 Dica de compra:</strong> {html.escape(res_salvo['dica_ia'])}</div>",
+                    unsafe_allow_html=True,
+                )
 
             if "busca_aberta_idx" not in st.session_state:
                 st.session_state["busca_aberta_idx"] = None
@@ -718,7 +778,6 @@ with tab_busca:
                     extra_badge = "<span class='badge-nota'>🏆 Popular</span>"
 
                 with st.container(border=True):
-                    # Visual clean: apenas foto, nome, avaliação e menor preço
                     subtitulo_clean = f"A partir de {formatar_brl(grupo['menor_preco'])}"
                     render_cabecalho_produto(
                         grupo["nome"],
