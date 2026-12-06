@@ -58,8 +58,8 @@ st.markdown(
         background: radial-gradient(circle at 85% 0%, #241042 0%, #0E0A17 42%, #08060D 100%);
         color: #F5F3FF;
     }
-    .block-container {
-        padding-top: 1.2rem !important;
+    .block-container, div[data-testid="stMainBlockContainer"] {
+        padding-top: 4.6rem !important;
         padding-bottom: 3.2rem !important;
         max-width: 760px;
     }
@@ -69,12 +69,12 @@ st.markdown(
         display: flex;
         align-items: center;
         gap: 14px;
-        padding: 8px 2px 14px 2px;
+        padding: 12px 2px 16px 2px;
         margin-bottom: 4px;
         border-bottom: 1px solid rgba(168, 85, 247, 0.18);
     }
     .brand-title {
-        font-size: 1.9rem;
+        font-size: 2.35rem;
         font-weight: 800;
         letter-spacing: -0.03em;
         line-height: 1.05;
@@ -115,7 +115,9 @@ st.markdown(
         transition: all 0.2s ease;
         background: transparent;
     }
-    div[data-testid="stRadio"] label > div:first-child {
+    div[data-baseweb="radio"] > div:first-child,
+    div[data-testid="stRadio"] label > div:first-child,
+    div[data-testid="stRadio"] input[type="radio"] {
         display: none !important;
     }
     div[data-testid="stRadio"] label[data-checked="true"],
@@ -296,12 +298,12 @@ def obter_chave_segura(nome: str) -> str:
 
 
 def _reduzir_imagem_ia(img_bytes: bytes) -> bytes:
-    """Reduz fotos pesadas da câmera do celular para envio rápido (máx 1024px)."""
+    """Comprime fotos do celular para ~35 KB (máx 600px) para resposta em ~1 segundo."""
     try:
         img = Image.open(BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        img.thumbnail((600, 600), Image.Resampling.BILINEAR)
         buf = BytesIO()
-        img.save(buf, format="JPEG", quality=85, optimize=True)
+        img.save(buf, format="JPEG", quality=75, optimize=True)
         return buf.getvalue()
     except Exception:
         return img_bytes
@@ -316,13 +318,14 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
     b64 = base64.b64encode(img_otimizada).decode("utf-8")
     headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key.strip()}
     payload = {
+        "generationConfig": {"maxOutputTokens": 40, "temperature": 0.1},
         "contents": [
             {
                 "parts": [
                     {
                         "text": (
-                            "Identifique o produto principal desta foto (marca, modelo e tamanho/capacidade se visível) "
-                            "para pesquisar o preço. Responda APENAS com o nome curto do produto."
+                            "Identifique o produto principal desta foto (marca, modelo e volume/tamanho se visível). "
+                            "Responda APENAS com o nome curto do produto para busca em lojas, sem explicações."
                         )
                     },
                     {"inline_data": {"mime_type": mime, "data": b64}},
@@ -776,14 +779,14 @@ with st.sidebar:
 st.markdown(
     """
     <div class="brand-header">
-        <svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" style="flex-shrink:0;">
+        <svg width="60" height="60" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" style="flex-shrink:0;">
             <defs>
                 <linearGradient id="mbGrad" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
                     <stop offset="0%" stop-color="#8A05BE"/>
                     <stop offset="100%" stop-color="#C084FC"/>
                 </linearGradient>
             </defs>
-            <rect width="48" height="48" rx="14" fill="url(#mbGrad)"/>
+            <rect width="60" height="60" rx="14" fill="url(#mbGrad)"/>
             <path d="M11 16L20 25L26 19L35 28" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
             <path d="M27 29H36V20" stroke="#34D399" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
             <circle cx="35" cy="28" r="2.2" fill="#34D399"/>
@@ -837,61 +840,35 @@ if aba_atual == "🔍 Buscar":
                     st.session_state["busca_aberta_idx"] = None
                     st.rerun()
 
-    # Câmera traseira / galeria com leitura de código de barras + IA + fallback por palavra-chave
-    with st.expander("📷 Buscar por Foto / Câmera Traseira", expanded=st.session_state.get("expander_foto_aberto", False)):
-        st.caption("Toque em **Browse files** e escolha **Câmera** (traseira) ou **Galeria**. A busca inicia automaticamente.")
-        foto_escolhida = st.file_uploader(
-            "Tirar foto (Câmera Traseira) ou escolher da galeria",
+
+    with st.expander("📷 Buscar por Foto (Câmera ou Galeria)", expanded=False):
+        foto_up = st.file_uploader(
+            "Escolha uma foto ou tire com a câmera do celular",
             type=["jpg", "jpeg", "png", "webp"],
-            key="uploader_foto_produto",
+            key="uploader_foto_leve",
+            label_visibility="collapsed",
         )
-
-        if foto_escolhida is not None:
-            img_bytes = foto_escolhida.getvalue()
-            st.image(img_bytes, width=140)
-            assinatura_foto = f"{foto_escolhida.name}_{len(img_bytes)}"
-
-            if st.session_state.get("ultima_foto_processada") != assinatura_foto:
-                st.session_state["ultima_foto_processada"] = assinatura_foto
-                st.session_state["expander_foto_aberto"] = True
-
-                termo_foto = ""
-                if ler_codigo_barras_foto is not None:
-                    codigo = ler_codigo_barras_foto(img_bytes)
-                    if codigo:
-                        termo_foto = codigo
-                        st.toast(f"Código de barras lido: {codigo}")
-
-                if not termo_foto:
+        if foto_up is not None:
+            img_bytes = foto_up.getvalue()
+            c_prev, c_act = st.columns([1, 3])
+            with c_prev:
+                st.image(img_bytes, width=84)
+            with c_act:
+                if st.button("✨ Identificar Produto e Buscar", key="btn_foto_leve", use_container_width=True):
                     gemini_key = obter_chave_segura("GEMINI_API_KEY")
-                    with st.spinner("Identificando produto pela foto..."):
+                    with st.spinner("Lendo produto na foto..."):
                         id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
                     if id_res["sucesso"]:
                         termo_foto = id_res["nome"]
+                        registrar_busca_recente(termo_foto)
+                        with st.spinner(f"Buscando '{termo_foto}'..."):
+                            res_busca = executar_busca_ao_vivo(termo_foto)
+                        res_busca["termo_identificado"] = termo_foto
+                        st.session_state["ultima_busca"] = res_busca
+                        st.session_state["busca_aberta_idx"] = None
+                        st.rerun()
                     else:
-                        st.session_state["erro_foto_msg"] = id_res["erro"]
-
-                if termo_foto:
-                    st.session_state["erro_foto_msg"] = ""
-                    registrar_busca_recente(termo_foto)
-                    with st.spinner(f"Buscando '{termo_foto}' e comparando visualmente..."):
-                        res_busca = executar_busca_ao_vivo(termo_foto, imagem_referencia_bytes=img_bytes)
-                    res_busca["termo_identificado"] = termo_foto
-                    st.session_state["ultima_busca"] = res_busca
-                    st.session_state["busca_aberta_idx"] = None
-                    st.session_state["expander_foto_aberto"] = False
-                    st.rerun()
-
-            if st.session_state.get("erro_foto_msg"):
-                st.warning(f"Não foi possível identificar automaticamente ({st.session_state['erro_foto_msg']}).")
-                dica_manual = st.text_input("Digite 1 ou 2 palavras do produto para buscar comparando com sua foto:", key="dica_foto_manual")
-                if st.button("🔎 Buscar com esta foto", use_container_width=True) and dica_manual.strip():
-                    with st.spinner(f"Buscando '{dica_manual}' com comparativo visual da foto..."):
-                        res_busca = executar_busca_ao_vivo(dica_manual.strip(), imagem_referencia_bytes=img_bytes)
-                    res_busca["termo_identificado"] = dica_manual.strip()
-                    st.session_state["ultima_busca"] = res_busca
-                    st.session_state["busca_aberta_idx"] = None
-                    st.rerun()
+                        st.warning(id_res["erro"])
 
     if pesquisar and termo_busca.strip():
         registrar_busca_recente(termo_busca)
