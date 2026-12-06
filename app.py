@@ -3,6 +3,9 @@ import html
 import inspect
 import os
 from datetime import datetime
+from io import BytesIO
+
+from PIL import Image
 
 import requests
 import streamlit as st
@@ -181,12 +184,25 @@ def obter_chave_segura(nome: str) -> str:
         return ""
 
 
+def _reduzir_imagem_ia(img_bytes: bytes) -> bytes:
+    """Reduz fotos pesadas da câmera do celular para envio rápido (máx 1024px)."""
+    try:
+        img = Image.open(BytesIO(img_bytes)).convert("RGB")
+        img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=85, optimize=True)
+        return buf.getvalue()
+    except Exception:
+        return img_bytes
+
+
 def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
     if not gemini_key:
         return {"sucesso": False, "nome": "", "erro": "Configure GEMINI_API_KEY nos Secrets ou no .env."}
 
-    mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "image/jpeg"
-    b64 = base64.b64encode(img_bytes).decode("utf-8")
+    img_otimizada = _reduzir_imagem_ia(img_bytes)
+    mime = "image/jpeg"
+    b64 = base64.b64encode(img_otimizada).decode("utf-8")
     headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key.strip()}
     payload = {
         "contents": [
@@ -207,7 +223,7 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
     for modelo in modelos:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=15)
+            resp = requests.post(url, json=payload, headers=headers, timeout=35)
             if resp.status_code == 404:
                 continue
             resp.raise_for_status()
@@ -240,7 +256,7 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
             modelos_api.sort(key=lambda n: ("flash" not in n.lower(), n))
             for mod in modelos_api[:4]:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-                resp = requests.post(url, json=payload, headers=headers, timeout=15)
+                resp = requests.post(url, json=payload, headers=headers, timeout=35)
                 if resp.status_code == 200:
                     texto = (
                         resp.json()
@@ -352,6 +368,8 @@ def executar_busca_ao_vivo(
             "serper_api_key": serper_key,
             "serpapi_key": serpapi_key,
         }
+        if "gemini_api_key" in sig.parameters and gemini_key:
+            kwargs["gemini_api_key"] = gemini_key
         if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
             kwargs["imagem_referencia_url"] = imagem_referencia_url
         if "imagem_referencia_bytes" in sig.parameters and imagem_referencia_bytes:
@@ -553,7 +571,13 @@ def render_metricas_2x2(stats: dict) -> None:
 
 
 def _render_cards_ofertas(ofertas: list) -> None:
-    for of in ofertas:
+    urls_vistas = set()
+    for of in sorted(ofertas, key=lambda x: x["preco"]):
+        u = of.get("url", "").strip()
+        if u and u in urls_vistas:
+            continue
+        if u:
+            urls_vistas.add(u)
         with st.container(border=True):
             st.markdown(f"**{of['loja']}** · **{formatar_brl(of['preco'])}**")
             st.caption(f"Fonte: {of.get('fonte', of['loja'])}")
@@ -646,9 +670,19 @@ if not obter_chave_segura("SERPER_API_KEY") or not obter_chave_segura("GEMINI_AP
         "**Settings > Secrets** no Streamlit Cloud (ou no `.env` local)."
     )
 
-tab_busca, tab_painel = st.tabs(["🔍 Buscar", "📊 Monitorados"])
+aba_atual = st.radio(
+    "Navegação",
+    ["🔍 Buscar", "📊 Monitorados"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
 
-with tab_busca:
+if aba_atual != st.session_state.get("aba_anterior"):
+    st.session_state["aba_anterior"] = aba_atual
+    if aba_atual == "📊 Monitorados":
+        st.session_state["precisa_atualizar_monitorados"] = True
+
+if aba_atual == "🔍 Buscar":
     termo_busca = st.text_input(
         "O que você procura?",
         placeholder="Ex: kit meias cano curto, Demaquilante Bioré...",
@@ -720,11 +754,13 @@ with tab_busca:
             else:
                 st.success(f"{len(grupos)} produto(s) · {aviso_ord}")
 
-            if res_salvo.get("dica_ia"):
-                st.markdown(
-                    f"<div class='dica-ia'><strong>💡 Dica de compra:</strong> {html.escape(res_salvo['dica_ia'])}</div>",
-                    unsafe_allow_html=True,
-                )
+            if res_salvo.get("indicados_ia") or res_salvo.get("dica_ia"):
+                itens_ia = ""
+                if res_salvo.get("indicados_ia"):
+                    nomes_ia = ", ".join(html.escape(x) for x in res_salvo["indicados_ia"])
+                    itens_ia = f"<div><strong>✨ Recomendações incluídas na busca:</strong> {nomes_ia}</div>"
+                dica_txt = f"<div style='margin-top:4px;'><strong>💡 Dica:</strong> {html.escape(res_salvo['dica_ia'])}</div>" if res_salvo.get("dica_ia") else ""
+                st.markdown(f"<div class='dica-ia'>{itens_ia}{dica_txt}</div>", unsafe_allow_html=True)
 
             if "busca_aberta_idx" not in st.session_state:
                 st.session_state["busca_aberta_idx"] = None
@@ -773,12 +809,14 @@ with tab_busca:
                                 imagem_url=grupo.get("imagem_url", ""),
                             )
                             st.session_state[f"ofertas_ao_vivo_{pid}"] = grupo["ofertas"]
-                            for of in grupo["ofertas"]:
+                            agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            for of in reversed(sorted(grupo["ofertas"], key=lambda x: x["preco"])):
                                 registrar_preco_seguro(
                                     pid,
                                     of["preco"],
                                     fonte=of["loja"],
                                     url_oferta=of["url"],
+                                    coletado_em=agora_lote,
                                 )
                             if buscar_historico_web:
                                 serper_key = obter_chave_segura("SERPER_API_KEY")
@@ -796,7 +834,47 @@ with tab_busca:
                         render_lista_ofertas_expansiveis(grupo["ofertas"])
 
 
-with tab_painel:
+elif aba_atual == "📊 Monitorados":
+    if st.session_state.pop("precisa_atualizar_monitorados", False):
+        prods_auto = listar_produtos()
+        if prods_auto:
+            with st.spinner("Atualizando preços e médias automaticamente..."):
+                for prod in prods_auto:
+                    res = checar_e_atualizar_media_seguro(
+                        prod["url"],
+                        nome_produto=prod["nome"],
+                        imagem_referencia_url=prod.get("imagem_url", ""),
+                    )
+                    if res.get("imagem_url") and not prod.get("imagem_url"):
+                        atualizar_imagem_seguro(prod["id"], res["imagem_url"])
+                    for hw in res.get("historico_web", []):
+                        registrar_preco_seguro(
+                            prod["id"],
+                            hw["preco"],
+                            fonte=hw["fonte"],
+                            url_oferta=hw["url"],
+                            coletado_em=hw["data"],
+                        )
+                    ofertas_enc = res.get("ofertas_encontradas", [])
+                    if ofertas_enc:
+                        st.session_state[f"ofertas_ao_vivo_{prod['id']}"] = ofertas_enc
+                        agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        for of in reversed(sorted(ofertas_enc[:5], key=lambda x: x["preco"])):
+                            registrar_preco_seguro(
+                                prod["id"],
+                                of["preco"],
+                                fonte=of["loja"],
+                                url_oferta=of["url"],
+                                coletado_em=agora_lote,
+                            )
+                    elif res["sucesso"]:
+                        registrar_preco_seguro(
+                            prod["id"],
+                            res["preco"],
+                            fonte=prod.get("loja") or res["loja"],
+                            url_oferta=prod["url"],
+                        )
+            st.toast("Preços e médias atualizados!")
     # Cadastro rápido por URL direto na tela (sem precisar abrir menu lateral no celular)
     with st.expander("➕ Adicionar Produto por URL", expanded=False):
         with st.form("form_novo_produto_mobile", clear_on_submit=True):
@@ -896,12 +974,14 @@ with tab_painel:
                         ofertas_enc = res.get("ofertas_encontradas", [])
                         if ofertas_enc:
                             st.session_state[f"ofertas_ao_vivo_{p['id']}"] = ofertas_enc
-                            for of in ofertas_enc[:5]:
+                            agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            for of in reversed(sorted(ofertas_enc[:5], key=lambda x: x["preco"])):
                                 registrar_preco_seguro(
                                     p["id"],
                                     of["preco"],
                                     fonte=of["loja"],
                                     url_oferta=of["url"],
+                                    coletado_em=agora_lote,
                                 )
                             st.toast(f"Atualizado! {len(ofertas_enc)} loja(s) encontrada(s).")
                             st.rerun()

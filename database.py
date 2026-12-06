@@ -99,7 +99,7 @@ def listar_produtos(db_path: Path = DB_PATH) -> List[Dict]:
                    (SELECT h.preco
                     FROM historico_precos h
                     WHERE h.produto_id = p.id
-                    ORDER BY h.coletado_em DESC, h.id DESC
+                    ORDER BY h.coletado_em DESC, h.preco ASC, h.id DESC
                     LIMIT 1) AS ultimo_preco,
                    (SELECT AVG(h.preco)
                     FROM historico_precos h
@@ -188,7 +188,9 @@ def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
 
     precos = [float(r["preco"]) for r in rows]
     total = len(precos)
-    preco_atual = precos[-1]
+    ultima_data = rows[-1]['coletado_em']
+    precos_ultima_data = [float(r['preco']) for r in rows if r['coletado_em'] == ultima_data]
+    preco_atual = min(precos_ultima_data)
     precos_ord = sorted(precos)
 
     meio = total // 2

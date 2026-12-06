@@ -78,8 +78,8 @@ def classificar_tipo_loja_irati(loja: str, url: str = "", texto_extra: str = "",
 
 def eh_busca_generica(termo: str) -> bool:
     tokens = _normalizar_tokens(termo)
-    modelos = _extrair_codigos_modelo(tokens)
-    return len(modelos) == 0 and len(tokens) <= 5
+    modelos_reais = {t for t in tokens if any(c.isalpha() for c in t) and any(c.isdigit() for c in t)}
+    return len(modelos_reais) == 0 and len(tokens) <= 5
 
 
 def _detectar_mime_imagem(img_bytes: bytes) -> str:
@@ -98,7 +98,7 @@ GEMINI_MODELOS_ATIVOS = [
 ]
 
 
-def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 15) -> str:
+def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 35) -> str:
     """Chama a API do Gemini enviando a chave no cabeçalho x-goog-api-key (obrigatório para chaves AQ.)."""
     headers = {
         "Content-Type": "application/json",
@@ -170,7 +170,15 @@ def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
     if not img_bytes or not gemini_api_key:
         return {"sucesso": False, "nome": "", "erro": "Chave GEMINI_API_KEY não configurada."}
 
-    mime_type = _detectar_mime_imagem(img_bytes)
+    try:
+        im = Image.open(BytesIO(img_bytes)).convert("RGB")
+        im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        im.save(buf, format="JPEG", quality=85, optimize=True)
+        img_bytes = buf.getvalue()
+        mime_type = "image/jpeg"
+    except Exception:
+        mime_type = _detectar_mime_imagem(img_bytes)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
     payload = {
         "contents": [
@@ -189,7 +197,7 @@ def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
         ]
     }
     try:
-        texto = _chamar_gemini_rest(payload, gemini_api_key, timeout=15)
+        texto = _chamar_gemini_rest(payload, gemini_api_key, timeout=35)
         return {"sucesso": True, "nome": texto[:100], "erro": None}
     except Exception as exc:
         return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
@@ -217,6 +225,39 @@ def gerar_dica_compra_ia(termo: str, gemini_api_key: str) -> str:
         return _chamar_gemini_rest(payload, gemini_api_key, timeout=10)
     except Exception:
         return ""
+
+
+def sugerir_produtos_ia(termo: str, gemini_api_key: str) -> List[str]:
+    """
+    Para buscas genéricas (ex: 'kit 2 travesseiros'), pede ao Gemini recomendações
+    dos melhores e mais bem avaliados produtos específicos vendidos no Brasil.
+    """
+    if not termo or not gemini_api_key:
+        return []
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": (
+                            f"Me indique 4 opções específicas (com marca e linha/modelo real vendidos no Brasil) "
+                            f"consideradas as melhores e mais bem avaliadas para '{termo}'. "
+                            "Responda APENAS com os 4 nomes de produtos, um por linha, sem numeração, sem marcadores e sem explicações."
+                        )
+                    }
+                ]
+            }
+        ]
+    }
+    try:
+        resp_txt = _chamar_gemini_rest(payload, gemini_api_key, timeout=15)
+        linhas = [
+            re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
+            for l in resp_txt.splitlines()
+        ]
+        return [l for l in linhas if len(l) >= 5][:4]
+    except Exception:
+        return []
 
 
 def _baixar_imagem(url: str) -> Optional[Image.Image]:
@@ -551,15 +592,19 @@ def agrupar_ofertas_por_produto(ofertas: List[Dict], ordenar_por_popularidade: b
                     "_tokens": tokens,
                     "_modelos": modelos,
                     "_chaves_vistas": {(oferta["loja"].lower(), round(oferta["preco"], 2))},
+                    "_urls_vistas": {oferta.get("url", "").strip()},
                 }
             )
         else:
             if 10 <= len(oferta["titulo"]) < len(grupo_alvo["nome"]):
                 grupo_alvo["nome"] = oferta["titulo"]
             chave = (oferta["loja"].lower(), round(oferta["preco"], 2))
-            if chave not in grupo_alvo["_chaves_vistas"]:
+            url_of = oferta.get("url", "").strip()
+            if chave not in grupo_alvo["_chaves_vistas"] and (not url_of or url_of not in grupo_alvo["_urls_vistas"]):
                 grupo_alvo["ofertas"].append(oferta)
                 grupo_alvo["_chaves_vistas"].add(chave)
+                if url_of:
+                    grupo_alvo["_urls_vistas"].add(url_of)
             if not grupo_alvo["imagem_url"] and oferta.get("imagem_url"):
                 grupo_alvo["imagem_url"] = oferta["imagem_url"]
 
@@ -714,11 +759,15 @@ def buscar_preco_url(
         )
         if res_web["sucesso"] and res_web["resultados"]:
             vistas = {(o["loja"].lower(), round(o["preco"], 2)) for o in ofertas_encontradas}
+            urls_vistas = {o.get("url", "").strip() for o in ofertas_encontradas if o.get("url")}
             for of in res_web["resultados"]:
                 chave = (of["loja"].lower(), round(of["preco"], 2))
-                if chave not in vistas:
+                u_of = of.get("url", "").strip()
+                if chave not in vistas and (not u_of or u_of not in urls_vistas):
                     ofertas_encontradas.append(of)
                     vistas.add(chave)
+                    if u_of:
+                        urls_vistas.add(u_of)
 
             if preco is None:
                 melhor = next(
@@ -975,6 +1024,7 @@ def buscar_precos_web(
     serpapi_key: Optional[str] = None,
     imagem_referencia_url: str = "",
     imagem_referencia_bytes: Optional[bytes] = None,
+    gemini_api_key: str = "",
 ) -> Dict:
     termo = termo.strip()
     if not termo:
@@ -982,6 +1032,7 @@ def buscar_precos_web(
 
     serper_key = serper_api_key or os.getenv("SERPER_API_KEY")
     generica = eh_busca_generica(termo)
+    indicados_ia = []
 
     tarefas = []
     with ThreadPoolExecutor(max_workers=6) as executor:
@@ -992,6 +1043,10 @@ def buscar_precos_web(
             if generica:
                 tarefas.append(executor.submit(_buscar_via_serper_shopping, f"{termo} mais vendido", serper_key, 25))
                 tarefas.append(executor.submit(_buscar_via_serper_mais_vendidos_comunidade, termo, serper_key))
+                if gemini_api_key:
+                    indicados_ia = sugerir_produtos_ia(termo, gemini_api_key)
+                    for ind in indicados_ia:
+                        tarefas.append(executor.submit(_buscar_via_serper_shopping, ind, serper_key, 8))
 
         tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 10))
 
@@ -1049,5 +1104,6 @@ def buscar_precos_web(
         "grupos": grupos,
         "fontes_ativas": fontes_ativas,
         "generica": generica,
+        "indicados_ia": indicados_ia if (generica and gemini_api_key) else [],
         "erro": None,
     }
