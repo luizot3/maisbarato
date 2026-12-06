@@ -182,9 +182,6 @@ def obter_chave_segura(nome: str) -> str:
 
 
 def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
-    if identificar_produto_por_foto is not None:
-        return identificar_produto_por_foto(img_bytes, gemini_key)
-
     if not gemini_key:
         return {"sucesso": False, "nome": "", "erro": "Configure GEMINI_API_KEY nos Secrets ou no .env."}
 
@@ -226,6 +223,37 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
                 return {"sucesso": True, "nome": texto[:100], "erro": None}
         except requests.RequestException as exc:
             return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
+
+    # Autodescoberta de modelos ativos na conta via GET /v1beta/models
+    try:
+        r_list = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers=headers,
+            timeout=10,
+        )
+        if r_list.status_code == 200:
+            modelos_api = [
+                m["name"].replace("models/", "")
+                for m in r_list.json().get("models", [])
+                if "generateContent" in (m.get("supportedGenerationMethods") or [])
+            ]
+            modelos_api.sort(key=lambda n: ("flash" not in n.lower(), n))
+            for mod in modelos_api[:4]:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
+                resp = requests.post(url, json=payload, headers=headers, timeout=15)
+                if resp.status_code == 200:
+                    texto = (
+                        resp.json()
+                        .get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                        .strip()
+                    )
+                    if texto:
+                        return {"sucesso": True, "nome": texto[:100], "erro": None}
+    except Exception:
+        pass
 
     return {"sucesso": False, "nome": "", "erro": "Nenhum modelo Gemini ativo respondeu (404)."}
 
@@ -642,18 +670,13 @@ with tab_busca:
                     st.session_state["busca_aberta_idx"] = None
                     st.rerun()
 
-    # Câmera traseira priorizada para celulares (via seletor nativo Android/iOS)
+    # Câmera traseira / galeria (sem câmera frontal do navegador)
     with st.expander("📷 Buscar pela Câmera Traseira / Foto", expanded=False):
-        st.caption("No celular, toque em **Browse files** e escolha **Câmera** para usar a câmera traseira com foco e flash.")
-        foto_up = st.file_uploader(
+        st.caption("No celular, toque em **Browse files** e escolha **Câmera** para fotografar com a câmera traseira.")
+        foto_escolhida = st.file_uploader(
             "Tirar foto (Câmera Traseira) ou escolher da galeria",
             type=["jpg", "jpeg", "png", "webp"],
         )
-        foto_cam = None
-        with st.popover("Ou abrir câmera direta do navegador", use_container_width=True):
-            foto_cam = st.camera_input("Câmera do navegador")
-
-        foto_escolhida = foto_up or foto_cam
 
         if foto_escolhida is not None:
             if st.button("📸 Identificar e Buscar Produto", use_container_width=True):
