@@ -126,6 +126,39 @@ def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 15) -
         except requests.RequestException as exc:
             ultimo_erro = str(exc)
             continue
+    # Autodescoberta de modelos ativos caso os nomes fixos retornem 404
+    try:
+        r_list = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers=headers,
+            timeout=10,
+        )
+        if r_list.status_code == 200:
+            modelos = r_list.json().get("models", [])
+            candidatos = [
+                m["name"].replace("models/", "")
+                for m in modelos
+                if "generateContent" in (m.get("supportedGenerationMethods") or [])
+            ]
+            # Prioriza modelos Flash
+            candidatos.sort(key=lambda n: ("flash" not in n.lower(), n))
+            for mod in candidatos[:4]:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
+                resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    texto = (
+                        data.get("candidates", [{}])[0]
+                        .get("content", {})
+                        .get("parts", [{}])[0]
+                        .get("text", "")
+                        .strip()
+                    )
+                    if texto:
+                        return texto
+    except Exception:
+        pass
+
     raise RuntimeError(ultimo_erro or "Nenhum modelo Gemini disponível.")
 
 
