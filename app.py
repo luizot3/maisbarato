@@ -106,32 +106,65 @@ st.markdown(
         letter-spacing: 0.01em;
     }
 
-    /* Barra de navegação fixa em 1 linha no celular e desktop */
+    html, body, .stApp {
+        overflow-x: hidden !important;
+        max-width: 100vw !important;
+    }
+    .block-container, div[data-testid="stMainBlockContainer"] {
+        padding-left: 0.85rem !important;
+        padding-right: 0.85rem !important;
+        overflow-x: hidden !important;
+        box-sizing: border-box !important;
+    }
+
+    /* Barra de navegação fixa em 1 linha, alinhada à largura da página */
     div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) {
-        display: flex !important;
-        flex-direction: row !important;
-        flex-wrap: nowrap !important;
-        gap: 6px !important;
+        display: grid !important;
+        grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+        gap: 4px !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
         background: rgba(18, 32, 59, 0.92);
-        padding: 5px;
+        padding: 4px;
         border-radius: 999px;
         border: 1px solid rgba(61, 82, 160, 0.45);
         margin-bottom: 14px;
     }
-    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) > div[data-testid="column"] {
-        flex: 1 1 0 !important;
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) > div {
+        width: 100% !important;
         min-width: 0 !important;
-        width: 33.33% !important;
+        max-width: 100% !important;
+        flex: none !important;
+        box-sizing: border-box !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) .stButton,
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) .stButton > button {
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+        box-sizing: border-box !important;
     }
     div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) button {
-        min-height: 42px !important;
-        padding: 6px 4px !important;
-        font-size: 0.80rem !important;
+        min-height: 40px !important;
+        height: 40px !important;
+        padding: 4px 2px !important;
+        font-size: clamp(0.66rem, 2.8vw, 0.84rem) !important;
+        letter-spacing: -0.02em !important;
         white-space: nowrap !important;
         overflow: hidden !important;
         text-overflow: ellipsis !important;
     }
-    .nav-ativo button {
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div[data-testid="stElementContainer"]:has(.nav-pill-marker),
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div[data-testid="stElementContainer"]:has(.nav-ativo-marker),
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div[data-testid="stMarkdownContainer"]:has(.nav-pill-marker),
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div[data-testid="stMarkdownContainer"]:has(.nav-ativo-marker) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div:has(> div > div > .nav-ativo-marker) + div button,
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) div:has(> div > .nav-ativo-marker) + div button {
         background: linear-gradient(90deg, #3D52A0, #4F68C4) !important;
         border-color: #D2DE5A !important;
         color: #FFFFFF !important;
@@ -693,23 +726,23 @@ if "aba_atual" not in st.session_state:
 
 c_n1, c_n2, c_n3 = st.columns(3)
 with c_n1:
-    st.markdown(f"<span class='nav-pill-marker'></span><div class='{'nav-ativo' if st.session_state['aba_atual'] == '🔍 Buscar' else ''}'>", unsafe_allow_html=True)
+    ativo_cls = "nav-ativo-marker" if st.session_state["aba_atual"] == "🔍 Buscar" else ""
+    st.markdown(f"<span class='nav-pill-marker {ativo_cls}'></span>", unsafe_allow_html=True)
     if st.button("🔍 Buscar", key="nav_buscar", use_container_width=True):
         st.session_state["aba_atual"] = "🔍 Buscar"
         st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
 with c_n2:
-    st.markdown(f"<div class='{'nav-ativo' if st.session_state['aba_atual'] == '📊 Monitorados' else ''}'>", unsafe_allow_html=True)
+    if st.session_state["aba_atual"] == "📊 Monitorados":
+        st.markdown("<span class='nav-ativo-marker'></span>", unsafe_allow_html=True)
     if st.button("📊 Monitorados", key="nav_mon", use_container_width=True):
         st.session_state["aba_atual"] = "📊 Monitorados"
         st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
 with c_n3:
-    st.markdown(f"<div class='{'nav-ativo' if st.session_state['aba_atual'] == '🔥 Sugestões' else ''}'>", unsafe_allow_html=True)
+    if st.session_state["aba_atual"] == "🔥 Sugestões":
+        st.markdown("<span class='nav-ativo-marker'></span>", unsafe_allow_html=True)
     if st.button("🔥 Sugestões", key="nav_sug", use_container_width=True):
         st.session_state["aba_atual"] = "🔥 Sugestões"
         st.rerun()
-    st.markdown("</div>", unsafe_allow_html=True)
 
 aba_atual = st.session_state["aba_atual"]
 
@@ -1014,7 +1047,7 @@ elif aba_atual == "🔥 Sugestões":
         st.info("Adicione pelo menos 1 produto em **📊 Monitorados** para receber sugestões personalizadas de promoções.")
     else:
         st.markdown("#### ✨ Produtos Recomendados em Promoção para Você")
-        assinatura_mon = tuple(p["id"] for p in produtos_mon)
+        assinatura_mon = ("v2_10sug", tuple(p["id"] for p in produtos_mon))
 
         col_rf, _ = st.columns([2, 1])
         atualizar_sug = st.button("🔄 Buscar Novas Promoções Baseadas nos Monitorados", use_container_width=True)

@@ -1212,25 +1212,84 @@ def checagem_rapida_monitorado(nome_produto: str, url: str = "", serper_api_key:
     return {"sucesso": False, "preco": None, "loja": "", "url": url, "ofertas": []}
 
 
+def _eh_mesmo_produto_ou_monitorado(titulo: str, conjuntos_bloqueados: List[set]) -> bool:
+    tokens_cand = set(_normalizar_tokens(titulo))
+    if not tokens_cand:
+        return False
+    for bloqueado in conjuntos_bloqueados:
+        if not bloqueado:
+            continue
+        inter = len(tokens_cand & bloqueado)
+        menor_tam = min(len(tokens_cand), len(bloqueado))
+        if menor_tam >= 2 and (inter / menor_tam) >= 0.60:
+            return True
+        if menor_tam == 1 and inter == 1:
+            return True
+    return False
+
+
+def _gerar_termos_fallback_novos(nomes_monitorados: List[str]) -> List[str]:
+    """Gera buscas de produtos novos e diferentes caso a IA não responda."""
+    texto = " ".join(nomes_monitorados).lower()
+    termos: List[str] = []
+    mapa_categorias = [
+        (["ventilador", "climatizador", "ar condicionado", "circulador"], [
+            "circulador de ar mondial", "umidificador de ar ultrassônico", "climatizador de ar portátil",
+            "ventilador de coluna silent", "torre de ventilação",
+        ]),
+        (["hidratante", "demaquilante", "creme", "protetor", "sabonete", "serum", "bioré", "bioderma", "cerave", "nivea"], [
+            "protetor solar facial la roche", "sérum vitamina c principia", "água micelar bioderma",
+            "gel de limpeza facial cerave", "hidratante corporal neutrogena", "protetor labial nivea",
+        ]),
+        (["travesseiro", "lençol", "edredom", "toalha", "colchão"], [
+            "jogo de lençol 400 fios", "edredom dupla face casal", "capa protetora de colchão impermeável",
+            "jogo de toalhas banho buddemeyer",
+        ]),
+        (["fone", "headset", "caixa de som", "mouse", "teclado", "ssd", "monitor", "celular"], [
+            "fone bluetooth jbl wave", "power bank anker 10000mah", "caixa de som jbl go 4",
+            "smartwatch amazfit bip", "carregador rápido usb-c baseus",
+        ]),
+    ]
+    for chaves, sugestoes_cat in mapa_categorias:
+        if any(c in texto for c in chaves):
+            termos.extend(sugestoes_cat)
+
+    gerais = [
+        "cafeteira elétrica mondial", "air fryer philips walita", "garrafa térmica stanley",
+        "escova secadora mondial", "ferro de passar a vapor philips", "aspirador de pó vertical",
+        "smart lâmpada wi-fi positivo", "kit organizador cozinha", "panela de pressão elétrica",
+        "liquidificador oster", "mouse sem fio logitech", "fone de ouvido bluetooth edifier",
+    ]
+    for g in gerais:
+        if g not in termos:
+            termos.append(g)
+    return termos[:16]
+
+
 def buscar_sugestoes_personalizadas(
     nomes_monitorados: List[str],
     serper_api_key: str = "",
     gemini_api_key: str = "",
 ) -> List[Dict]:
     """
-    Gera sugestões dinâmicas de produtos relacionados aos atuais monitorados
-    que estejam com bom preço / promoção ou menor preço recente.
+    Gera pelo menos 10 sugestões dinâmicas de produtos NOVOS e DIFERENTES
+    dos itens já monitorados, relacionados ao perfil do usuário e em promoção.
     """
     if not nomes_monitorados or not serper_api_key:
         return []
 
+    conjuntos_monitorados = [set(_normalizar_tokens(n)) for n in nomes_monitorados if n.strip()]
     termos_sugeridos: List[str] = []
+
     if gemini_api_key:
-        lista_str = "; ".join(nomes_monitorados[:8])
+        lista_str = "; ".join(nomes_monitorados[:10])
         prompt = (
-            f"Com base nestes produtos que o usuário acompanha ({lista_str}), "
-            "sugira 4 produtos relacionados, complementares ou concorrentes diretos muito bem avaliados "
-            "no Brasil que costumam ter boas promoções. Responda APENAS com os 4 nomes curtos, um por linha."
+            f"O usuário já monitora estes produtos: ({lista_str}).\n"
+            "Sugira EXATAMENTE 15 produtos NOVOS, DIFERENTES e bem avaliados vendidos no Brasil "
+            "(com marca e linha/modelo) que sejam complementares, da mesma categoria ou úteis para esse perfil "
+            "e que costumam ter boas promoções.\n"
+            "REGRA OBRIGATÓRIA: NÃO repita nem sugira variações de tamanho/cor dos produtos que o usuário já monitora.\n"
+            "Responda APENAS com os 15 nomes curtos dos produtos, um por linha, sem numeração e sem explicações."
         )
         try:
             resp_txt = _chamar_gemini_sdk_texto_ou_imagem(prompt, gemini_api_key)
@@ -1238,46 +1297,73 @@ def buscar_sugestoes_personalizadas(
                 resp_txt = _chamar_gemini_rest(
                     {"contents": [{"parts": [{"text": prompt}]}]},
                     gemini_api_key,
-                    timeout=15,
+                    timeout=18,
                 )
-            termos_sugeridos = [
+            candidatos = [
                 re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
                 for l in resp_txt.splitlines()
                 if len(l.strip()) >= 5
-            ][:4]
+            ]
+            termos_sugeridos = [
+                c for c in candidatos
+                if not _eh_mesmo_produto_ou_monitorado(c, conjuntos_monitorados)
+            ][:15]
         except Exception:
             termos_sugeridos = []
 
-    # Fallback se não houver resposta da IA: busca variações/promoções dos próprios monitorados
-    if not termos_sugeridos:
-        termos_sugeridos = [f"{n} promoção" for n in nomes_monitorados[:3]]
+    # Completa com termos novos de fallback se tiver menos de 14 termos
+    if len(termos_sugeridos) < 14:
+        for t_fb in _gerar_termos_fallback_novos(nomes_monitorados):
+            if not _eh_mesmo_produto_ou_monitorado(t_fb, conjuntos_monitorados) and t_fb not in termos_sugeridos:
+                termos_sugeridos.append(t_fb)
+            if len(termos_sugeridos) >= 15:
+                break
 
     sugestoes: List[Dict] = []
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        futs = {ex.submit(_buscar_via_serper_shopping, t, serper_api_key, 8): t for t in termos_sugeridos}
+    conjuntos_ja_sugeridos: List[set] = []
+
+    def _buscar_candidatos_termo(termo_busca: str) -> Tuple[str, List[Dict]]:
+        return termo_busca, _buscar_via_serper_shopping(termo_busca, serper_api_key, 8)
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(_buscar_candidatos_termo, t) for t in termos_sugeridos[:15]]
         for fut in as_completed(futs):
-            termo_orig = futs[fut]
             try:
-                ofertas = fut.result()
+                termo_orig, ofertas = fut.result()
                 if not ofertas:
                     continue
                 ofertas.sort(key=lambda x: x["preco"])
-                melhor = ofertas[0]
+
+                # Escolhe o item mais barato que NÃO seja monitorado e NÃO seja repetido
+                escolhido = None
+                for of in ofertas:
+                    titulo = of.get("titulo", "")
+                    if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_monitorados):
+                        continue
+                    if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_ja_sugeridos):
+                        continue
+                    escolhido = of
+                    break
+
+                if not escolhido:
+                    continue
+
+                conjuntos_ja_sugeridos.append(set(_normalizar_tokens(escolhido["titulo"])))
                 precos = [o["preco"] for o in ofertas]
                 media_atual = round(sum(precos) / len(precos), 2)
-                desconto_pct = round(((melhor["preco"] - media_atual) / media_atual) * 100, 1) if media_atual > 0 else 0.0
+                desconto_pct = round(((escolhido["preco"] - media_atual) / media_atual) * 100, 1) if media_atual > 0 else 0.0
                 sugestoes.append(
                     {
-                        "nome": melhor["titulo"],
+                        "nome": escolhido["titulo"],
                         "termo_base": termo_orig,
-                        "preco": melhor["preco"],
+                        "preco": escolhido["preco"],
                         "media_mercado": media_atual,
                         "desconto_pct": desconto_pct,
-                        "loja": melhor["loja"],
-                        "url": melhor["url"],
-                        "imagem_url": melhor.get("imagem_url", ""),
-                        "nota": melhor.get("nota"),
-                        "avaliacoes": melhor.get("avaliacoes", 0),
+                        "loja": escolhido["loja"],
+                        "url": escolhido["url"],
+                        "imagem_url": escolhido.get("imagem_url", ""),
+                        "nota": escolhido.get("nota"),
+                        "avaliacoes": escolhido.get("avaliacoes", 0),
                         "ofertas": ofertas[:5],
                     }
                 )
@@ -1285,4 +1371,4 @@ def buscar_sugestoes_personalizadas(
                 continue
 
     sugestoes.sort(key=lambda x: x["desconto_pct"])
-    return sugestoes
+    return sugestoes[:12]
