@@ -7,11 +7,10 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from io import BytesIO
 
-from PIL import Image
-
 import requests
 import streamlit as st
 from dotenv import load_dotenv
+from PIL import Image
 
 import database
 from database import (
@@ -26,17 +25,19 @@ from database import (
 from scraper import buscar_preco_url, buscar_precos_web, limpar_preco
 
 try:
-    from scraper import buscar_historico_web
+    from scraper import (
+        buscar_historico_web,
+        buscar_sugestoes_personalizadas,
+        checagem_rapida_monitorado,
+        gerar_dica_compra_ia,
+        identificar_produto_por_foto,
+    )
 except ImportError:
     buscar_historico_web = None
-
-try:
-    from scraper import checagem_rapida_monitorado, gerar_dica_compra_ia, identificar_produto_por_foto, ler_codigo_barras_foto
-except ImportError:
-    identificar_produto_por_foto = None
-    gerar_dica_compra_ia = None
-    ler_codigo_barras_foto = None
+    buscar_sugestoes_personalizadas = None
     checagem_rapida_monitorado = None
+    gerar_dica_compra_ia = None
+    identificar_produto_por_foto = None
 
 load_dotenv()
 
@@ -47,16 +48,20 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-init_db()
+@st.cache_resource
+def _inicializar_banco_uma_vez():
+    init_db()
+    return True
 
-# Visual escuro mobile-first inspirado no app do Nubank (alvos de toque >= 48px)
+_inicializar_banco_uma_vez()
+
+# Nova Paleta: Azul Marinho Escuro (#0B1324 / #12203B), Azul Cobalto (#3D52A0), Azul Celeste (#8AB8D8) e Amarelo-Lima (#D2DE5A)
 st.markdown(
     """
     <style>
-    /* --- DESIGN SYSTEM MAI$BARATO (Dark Nubank + Clareza de Buscador Mobile) --- */
     .stApp {
-        background: radial-gradient(circle at 85% 0%, #241042 0%, #0E0A17 42%, #08060D 100%);
-        color: #F5F3FF;
+        background: radial-gradient(circle at 85% 0%, #1B315E 0%, #0B1324 48%, #070D19 100%);
+        color: #F0F6FC;
     }
     .block-container, div[data-testid="stMainBlockContainer"] {
         padding-top: 4.6rem !important;
@@ -64,14 +69,14 @@ st.markdown(
         max-width: 760px;
     }
 
-    /* Header / Logotipo */
+    /* Cabeçalho e Logotipo Mai$Barato */
     .brand-header {
         display: flex;
         align-items: center;
         gap: 14px;
         padding: 12px 2px 16px 2px;
-        margin-bottom: 4px;
-        border-bottom: 1px solid rgba(168, 85, 247, 0.18);
+        margin-bottom: 6px;
+        border-bottom: 1px solid rgba(138, 184, 216, 0.22);
     }
     .brand-title {
         font-size: 2.35rem;
@@ -81,16 +86,16 @@ st.markdown(
         color: #FFFFFF;
     }
     .brand-dollar {
-        color: #34D399;
-        text-shadow: 0 0 18px rgba(52, 211, 153, 0.50);
+        color: #D2DE5A;
+        text-shadow: 0 0 18px rgba(210, 222, 90, 0.45);
         font-weight: 900;
     }
     .brand-barato {
-        color: #E9D5FF;
+        color: #8AB8D8;
     }
     .brand-sub {
-        font-size: 0.82rem;
-        color: #C4B5FD;
+        font-size: 0.84rem;
+        color: #8AB8D8;
         margin-top: 3px;
         letter-spacing: 0.01em;
     }
@@ -98,22 +103,23 @@ st.markdown(
     /* Navegação em pílulas (sem bolinhas de radio) */
     div[data-testid="stRadio"] > div[role="radiogroup"] {
         display: flex;
-        gap: 8px;
-        background: rgba(23, 18, 36, 0.9);
+        gap: 6px;
+        background: rgba(18, 32, 59, 0.92);
         padding: 5px;
         border-radius: 999px;
-        border: 1px solid rgba(168, 85, 247, 0.25);
-        margin-bottom: 12px;
+        border: 1px solid rgba(61, 82, 160, 0.45);
+        margin-bottom: 14px;
     }
     div[data-testid="stRadio"] label {
         flex: 1;
         justify-content: center;
         border-radius: 999px !important;
-        padding: 10px 14px !important;
+        padding: 10px 8px !important;
         margin: 0 !important;
         cursor: pointer;
         transition: all 0.2s ease;
         background: transparent;
+        font-size: 0.9rem !important;
     }
     div[data-baseweb="radio"] > div:first-child,
     div[data-testid="stRadio"] label > div:first-child,
@@ -122,64 +128,63 @@ st.markdown(
     }
     div[data-testid="stRadio"] label[data-checked="true"],
     div[data-testid="stRadio"] label:has(input:checked) {
-        background: linear-gradient(90deg, #8A05BE, #A855F7) !important;
+        background: linear-gradient(90deg, #3D52A0, #4F68C4) !important;
         color: #FFFFFF !important;
-        box-shadow: 0 4px 14px rgba(138, 5, 190, 0.45);
+        box-shadow: 0 4px 14px rgba(61, 82, 160, 0.45);
     }
 
     /* Inputs e Barra de Busca */
     div[data-testid="stTextInput"] input,
     div[data-testid="stNumberInput"] input {
         border-radius: 999px !important;
-        background: rgba(23, 18, 38, 0.95) !important;
-        border: 1px solid rgba(168, 85, 247, 0.35) !important;
+        background: rgba(18, 32, 59, 0.96) !important;
+        border: 1px solid rgba(138, 184, 216, 0.35) !important;
         color: #FFFFFF !important;
         padding: 12px 18px !important;
         min-height: 48px !important;
         font-size: 1rem !important;
     }
     div[data-testid="stTextInput"] input:focus {
-        border-color: #34D399 !important;
-        box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25) !important;
+        border-color: #D2DE5A !important;
+        box-shadow: 0 0 0 2px rgba(210, 222, 90, 0.25) !important;
     }
 
     /* Cards & Containers */
     div[data-testid="stVerticalBlockBorderWrapper"] {
-        background: linear-gradient(155deg, rgba(31, 22, 51, 0.92), rgba(18, 13, 30, 0.96));
-        border: 1px solid rgba(168, 85, 247, 0.26) !important;
+        background: linear-gradient(155deg, rgba(18, 32, 59, 0.92), rgba(11, 19, 36, 0.96));
+        border: 1px solid rgba(61, 82, 160, 0.42) !important;
         border-radius: 18px !important;
         box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
     }
 
-    /* Expanders (Lojas Online, Irati-PR, Câmera, Cadastro) */
+    /* Expanders */
     details[data-testid="stExpander"] {
-        background: rgba(23, 17, 38, 0.78) !important;
-        border: 1px solid rgba(168, 85, 247, 0.26) !important;
+        background: rgba(18, 32, 59, 0.78) !important;
+        border: 1px solid rgba(138, 184, 216, 0.25) !important;
         border-radius: 14px !important;
         overflow: hidden;
     }
     details[data-testid="stExpander"] summary {
         font-weight: 600 !important;
-        color: #EDE9FE !important;
+        color: #F0F6FC !important;
         min-height: 46px !important;
     }
 
-    /* Botões em pílula >= 48px para polegar no celular */
+    /* Botões em pílula >= 48px */
     .stButton > button, .stLinkButton > a {
         min-height: 48px !important;
         border-radius: 999px !important;
-        border: 1px solid rgba(168, 85, 247, 0.45) !important;
-        background: linear-gradient(90deg, rgba(138, 5, 190, 0.30), rgba(168, 85, 247, 0.20)) !important;
-        color: #F5F3FF !important;
+        border: 1px solid rgba(138, 184, 216, 0.38) !important;
+        background: linear-gradient(90deg, rgba(61, 82, 160, 0.40), rgba(61, 82, 160, 0.22)) !important;
+        color: #F0F6FC !important;
         font-weight: 600 !important;
         font-size: 0.95rem !important;
         transition: all 0.2s ease;
     }
     .stButton > button:hover, .stLinkButton > a:hover {
-        background: linear-gradient(90deg, #8A05BE, #A855F7) !important;
-        border-color: #C084FC !important;
+        background: linear-gradient(90deg, #3D52A0, #556FD1) !important;
+        border-color: #D2DE5A !important;
         color: #FFFFFF !important;
-        transform: translateY(-1px);
     }
 
     /* Grade 2x2 de Métricas */
@@ -190,15 +195,15 @@ st.markdown(
         margin: 10px 0 6px 0;
     }
     .metric-card {
-        background: linear-gradient(145deg, rgba(138, 5, 190, 0.16), rgba(20, 15, 34, 0.9));
-        border: 1px solid rgba(168, 85, 247, 0.32);
-        border-top: 2px solid #A855F7;
+        background: linear-gradient(145deg, rgba(61, 82, 160, 0.18), rgba(11, 19, 36, 0.92));
+        border: 1px solid rgba(138, 184, 216, 0.28);
+        border-top: 2px solid #D2DE5A;
         border-radius: 14px;
         padding: 12px 14px;
     }
     .metric-label {
         font-size: 0.76rem;
-        color: #C4B5FD;
+        color: #8AB8D8;
         margin-bottom: 3px;
         text-transform: uppercase;
         letter-spacing: 0.03em;
@@ -211,12 +216,12 @@ st.markdown(
     }
     .metric-sub {
         font-size: 0.74rem;
-        color: #DDD6FE;
-        opacity: 0.85;
+        color: #8AB8D8;
+        opacity: 0.9;
         margin-top: 4px;
     }
 
-    /* Selos e Badges */
+    /* Badges */
     .badge-oportunidade {
         display: inline-block;
         font-size: 0.72rem;
@@ -227,9 +232,9 @@ st.markdown(
         vertical-align: middle;
     }
     .badge-bom {
-        background: rgba(16, 185, 129, 0.20);
-        color: #34D399;
-        border: 1px solid rgba(52, 211, 153, 0.45);
+        background: rgba(210, 222, 90, 0.18);
+        color: #D2DE5A;
+        border: 1px solid rgba(210, 222, 90, 0.55);
     }
     .badge-caro {
         background: rgba(244, 63, 94, 0.20);
@@ -237,9 +242,9 @@ st.markdown(
         border: 1px solid rgba(251, 113, 133, 0.45);
     }
     .badge-neutro {
-        background: rgba(168, 85, 247, 0.22);
-        color: #DDD6FE;
-        border: 1px solid rgba(192, 132, 252, 0.45);
+        background: rgba(138, 184, 216, 0.18);
+        color: #8AB8D8;
+        border: 1px solid rgba(138, 184, 216, 0.40);
     }
     .badge-nota {
         display: inline-block;
@@ -247,23 +252,23 @@ st.markdown(
         font-weight: 700;
         padding: 2px 8px;
         border-radius: 999px;
-        background: rgba(251, 191, 36, 0.16);
-        color: #FCD34D;
-        border: 1px solid rgba(252, 211, 77, 0.4);
+        background: rgba(210, 222, 90, 0.16);
+        color: #D2DE5A;
+        border: 1px solid rgba(210, 222, 90, 0.45);
         margin-right: 6px;
     }
     .dica-ia {
-        background: linear-gradient(90deg, rgba(138, 5, 190, 0.22), rgba(52, 211, 153, 0.08));
-        border-left: 4px solid #34D399;
+        background: linear-gradient(90deg, rgba(61, 82, 160, 0.25), rgba(210, 222, 90, 0.08));
+        border-left: 4px solid #D2DE5A;
         border-radius: 12px;
         padding: 12px 14px;
         margin: 8px 0 12px 0;
         font-size: 0.9rem;
-        color: #EDE9FE;
+        color: #F0F6FC;
     }
     section[data-testid="stSidebar"] {
-        background: #0D0916 !important;
-        border-right: 1px solid rgba(168, 85, 247, 0.22);
+        background: #080F1E !important;
+        border-right: 1px solid rgba(138, 184, 216, 0.22);
     }
     </style>
     """,
@@ -298,7 +303,6 @@ def obter_chave_segura(nome: str) -> str:
 
 
 def _reduzir_imagem_ia(img_bytes: bytes) -> bytes:
-    """Comprime fotos do celular para ~35 KB (máx 600px) para resposta em ~1 segundo."""
     try:
         img = Image.open(BytesIO(img_bytes)).convert("RGB")
         img.thumbnail((600, 600), Image.Resampling.BILINEAR)
@@ -310,91 +314,63 @@ def _reduzir_imagem_ia(img_bytes: bytes) -> bytes:
 
 
 def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
+    if not img_bytes:
+        return {"sucesso": False, "nome": "", "erro": "A imagem enviada veio vazia."}
     if not gemini_key:
         return {"sucesso": False, "nome": "", "erro": "Configure GEMINI_API_KEY nos Secrets ou no .env."}
 
+    if identificar_produto_por_foto is not None:
+        res = identificar_produto_por_foto(img_bytes, gemini_key)
+        if res.get("sucesso"):
+            return res
+
+    # Tentativa direta com SDK google-genai ou REST x-goog-api-key
     img_otimizada = _reduzir_imagem_ia(img_bytes)
-    mime = "image/jpeg"
+    prompt = (
+        "Identifique o produto principal desta foto (marca, modelo e volume/tamanho se visível). "
+        "Responda APENAS com o nome curto do produto para busca em lojas, sem explicações."
+    )
+    try:
+        from google import genai
+        client = genai.Client(api_key=gemini_key.strip())
+        img_pil = Image.open(BytesIO(img_otimizada)).convert("RGB")
+        for modelo in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-2.5-flash"):
+            try:
+                r = client.models.generate_content(model=modelo, contents=[img_pil, prompt])
+                if getattr(r, "text", None):
+                    return {"sucesso": True, "nome": r.text.strip()[:100], "erro": None}
+            except Exception:
+                continue
+    except ImportError:
+        pass
+
     b64 = base64.b64encode(img_otimizada).decode("utf-8")
     headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key.strip()}
     payload = {
         "generationConfig": {"maxOutputTokens": 40, "temperature": 0.1},
-        "contents": [
-            {
-                "parts": [
-                    {
-                        "text": (
-                            "Identifique o produto principal desta foto (marca, modelo e volume/tamanho se visível). "
-                            "Responda APENAS com o nome curto do produto para busca em lojas, sem explicações."
-                        )
-                    },
-                    {"inline_data": {"mime_type": mime, "data": b64}},
-                ]
-            }
-        ]
+        "contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": "image/jpeg", "data": b64}}]}],
     }
-    modelos = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-2.5-flash"]
-    for modelo in modelos:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+    for modelo in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-2.5-flash"):
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=35)
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
+                json=payload,
+                headers=headers,
+                timeout=30,
+            )
             if resp.status_code == 404:
                 continue
             resp.raise_for_status()
-            data = resp.json()
-            texto = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-                .strip()
-            )
+            texto = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "").strip()
             if texto:
                 return {"sucesso": True, "nome": texto[:100], "erro": None}
         except requests.RequestException as exc:
             return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
 
-    # Autodescoberta de modelos ativos na conta via GET /v1beta/models
-    try:
-        r_list = requests.get(
-            "https://generativelanguage.googleapis.com/v1beta/models",
-            headers=headers,
-            timeout=10,
-        )
-        if r_list.status_code == 200:
-            modelos_api = [
-                m["name"].replace("models/", "")
-                for m in r_list.json().get("models", [])
-                if "generateContent" in (m.get("supportedGenerationMethods") or [])
-            ]
-            modelos_api.sort(key=lambda n: ("flash" not in n.lower(), n))
-            for mod in modelos_api[:4]:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-                resp = requests.post(url, json=payload, headers=headers, timeout=35)
-                if resp.status_code == 200:
-                    texto = (
-                        resp.json()
-                        .get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "")
-                        .strip()
-                    )
-                    if texto:
-                        return {"sucesso": True, "nome": texto[:100], "erro": None}
-    except Exception:
-        pass
-
-    return {"sucesso": False, "nome": "", "erro": "Nenhum modelo Gemini ativo respondeu (404)."}
+    return {"sucesso": False, "nome": "", "erro": "Não foi possível identificar a foto automaticamente."}
 
 
-def salvar_produto_seguro(
-    nome: str,
-    url: str,
-    loja: str = "",
-    preco_alvo=None,
-    imagem_url: str = "",
-) -> int:
+def salvar_produto_seguro(nome: str, url: str, loja: str = "", preco_alvo=None, imagem_url: str = "") -> int:
     sig = inspect.signature(adicionar_produto)
     kwargs = {"loja": loja, "preco_alvo": preco_alvo}
     if "imagem_url" in sig.parameters:
@@ -424,11 +400,7 @@ def atualizar_imagem_seguro(produto_id: int, imagem_url: str) -> None:
         fn(produto_id, imagem_url)
 
 
-def checar_e_atualizar_media_seguro(
-    url: str,
-    nome_produto: str = "",
-    imagem_referencia_url: str = "",
-) -> dict:
+def checar_e_atualizar_media_seguro(url: str, nome_produto: str = "", imagem_referencia_url: str = "") -> dict:
     serper_key = obter_chave_segura("SERPER_API_KEY")
     sig = inspect.signature(buscar_preco_url)
     kwargs = {}
@@ -439,31 +411,30 @@ def checar_e_atualizar_media_seguro(
         kwargs["imagem_referencia_url"] = imagem_referencia_url
 
     res = buscar_preco_url(url, **kwargs)
-
-    if "ofertas_encontradas" not in res:
-        ofertas = []
-        if res["sucesso"]:
-            ofertas.append({"loja": res["loja"], "preco": res["preco"], "url": url, "fonte": "URL Direta"})
-        if nome_produto:
-            busca = executar_busca_ao_vivo(nome_produto, imagem_referencia_url=imagem_referencia_url)
-            if busca["sucesso"] and busca["resultados"]:
-                ofertas.extend(busca["resultados"])
-                if not res["sucesso"]:
-                    melhor = busca["resultados"][0]
-                    res = {
-                        "sucesso": True,
-                        "preco": melhor["preco"],
-                        "titulo": nome_produto,
-                        "loja": melhor["loja"],
-                        "imagem_url": melhor.get("imagem_url", ""),
-                        "erro": None,
-                    }
-        res["ofertas_encontradas"] = ofertas
-
     hist_web = []
     if buscar_historico_web and nome_produto and serper_key:
         hist_web = buscar_historico_web(nome_produto, serper_api_key=serper_key)
     res["historico_web"] = hist_web
+    return res
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def _busca_texto_cacheada(
+    termo: str,
+    serper_key: str,
+    serpapi_key: str,
+    gemini_key: str,
+    imagem_referencia_url: str = "",
+) -> dict:
+    sig = inspect.signature(buscar_precos_web)
+    kwargs = {"serper_api_key": serper_key, "serpapi_key": serpapi_key}
+    if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
+        kwargs["imagem_referencia_url"] = imagem_referencia_url
+    if "gemini_api_key" in sig.parameters and gemini_key:
+        kwargs["gemini_api_key"] = gemini_key
+    res = buscar_precos_web(termo, **kwargs)
+    if res.get("sucesso") and res.get("generica") and gerar_dica_compra_ia and gemini_key:
+        res["dica_ia"] = gerar_dica_compra_ia(termo, gemini_key)
     return res
 
 
@@ -476,110 +447,22 @@ def executar_busca_ao_vivo(
     serpapi_key = obter_chave_segura("SERPAPI_KEY")
     gemini_key = obter_chave_segura("GEMINI_API_KEY")
 
+    if not imagem_referencia_bytes:
+        return _busca_texto_cacheada(termo.strip(), serper_key, serpapi_key, gemini_key, imagem_referencia_url)
+
     sig = inspect.signature(buscar_precos_web)
-    if "serper_api_key" in sig.parameters:
-        kwargs = {
-            "serper_api_key": serper_key,
-            "serpapi_key": serpapi_key,
-        }
-        if "gemini_api_key" in sig.parameters and gemini_key:
-            kwargs["gemini_api_key"] = gemini_key
-        if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
-            kwargs["imagem_referencia_url"] = imagem_referencia_url
-        if "imagem_referencia_bytes" in sig.parameters and imagem_referencia_bytes:
-            kwargs["imagem_referencia_bytes"] = imagem_referencia_bytes
-        res = buscar_precos_web(termo, **kwargs)
-        if "grupos" in res:
-            if res.get("sucesso") and res.get("generica") and gerar_dica_compra_ia and gemini_key:
-                res["dica_ia"] = gerar_dica_compra_ia(termo, gemini_key)
-            return res
+    kwargs = {"serper_api_key": serper_key, "serpapi_key": serpapi_key}
+    if "imagem_referencia_url" in sig.parameters and imagem_referencia_url:
+        kwargs["imagem_referencia_url"] = imagem_referencia_url
+    if "imagem_referencia_bytes" in sig.parameters and imagem_referencia_bytes:
+        kwargs["imagem_referencia_bytes"] = imagem_referencia_bytes
+    if "gemini_api_key" in sig.parameters and gemini_key:
+        kwargs["gemini_api_key"] = gemini_key
 
-    if not serper_key:
-        return {
-            "sucesso": False,
-            "resultados": [],
-            "grupos": [],
-            "fontes_ativas": [],
-            "generica": False,
-            "erro": "Chave SERPER_API_KEY não configurada. Adicione em Settings > Secrets ou no .env.",
-        }
-
-    try:
-        resp = requests.post(
-            "https://google.serper.dev/shopping",
-            json={"q": termo.strip(), "gl": "br", "hl": "pt-br", "num": 40},
-            headers={"X-API-KEY": serper_key, "Content-Type": "application/json"},
-            timeout=12,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        resultados = []
-        for item in data.get("shopping", [])[:40]:
-            preco_val = limpar_preco(str(item.get("price", "")))
-            link = item.get("link") or ""
-            img = item.get("imageUrl") or item.get("thumbnailUrl") or item.get("thumbnail") or ""
-            if preco_val and link:
-                resultados.append(
-                    {
-                        "titulo": str(item.get("title", termo))[:100],
-                        "preco": preco_val,
-                        "loja": item.get("source") or "Google Shopping",
-                        "url": link,
-                        "imagem_url": img,
-                        "tipo_loja": "online",
-                        "nota": item.get("rating"),
-                        "avaliacoes": item.get("ratingCount") or 0,
-                        "fonte": "Google Shopping",
-                    }
-                )
-        resultados.sort(key=lambda x: x["preco"])
-        if not resultados:
-            return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "generica": False, "erro": "Nenhuma oferta encontrada."}
-
-        grupos_map = {}
-        for of in resultados:
-            chave = " ".join(of["titulo"].lower().split())
-            if chave not in grupos_map:
-                grupos_map[chave] = {
-                    "nome": of["titulo"],
-                    "imagem_url": of["imagem_url"],
-                    "ofertas": [],
-                }
-            grupos_map[chave]["ofertas"].append(of)
-            if not grupos_map[chave]["imagem_url"] and of["imagem_url"]:
-                grupos_map[chave]["imagem_url"] = of["imagem_url"]
-
-        grupos = []
-        for g in grupos_map.values():
-            precos = [o["preco"] for o in g["ofertas"]]
-            notas = [float(o["nota"]) for o in g["ofertas"] if o.get("nota")]
-            avals = [int(o["avaliacoes"]) for o in g["ofertas"] if o.get("avaliacoes")]
-            grupos.append(
-                {
-                    "nome": g["nome"],
-                    "imagem_url": g["imagem_url"],
-                    "menor_preco": min(precos),
-                    "maior_preco": max(precos),
-                    "media_ofertas": round(sum(precos) / len(precos), 2),
-                    "nota": round(max(notas), 1) if notas else None,
-                    "avaliacoes": max(avals) if avals else 0,
-                    "fontes": sorted({o["fonte"] for o in g["ofertas"]}),
-                    "ofertas": g["ofertas"],
-                    "ofertas_online": g["ofertas"],
-                    "ofertas_fisicas": [],
-                }
-            )
-        grupos.sort(key=lambda x: x["menor_preco"])
-        return {
-            "sucesso": True,
-            "resultados": resultados,
-            "grupos": grupos,
-            "fontes_ativas": ["Google Shopping"],
-            "generica": False,
-            "erro": None,
-        }
-    except requests.RequestException as exc:
-        return {"sucesso": False, "resultados": [], "grupos": [], "fontes_ativas": [], "generica": False, "erro": f"Erro ao consultar: {exc}"}
+    res = buscar_precos_web(termo, **kwargs)
+    if res.get("sucesso") and res.get("generica") and gerar_dica_compra_ia and gemini_key:
+        res["dica_ia"] = gerar_dica_compra_ia(termo, gemini_key)
+    return res
 
 
 def calcular_badge_html(atual, media) -> str:
@@ -618,18 +501,18 @@ def render_cabecalho_produto(
             f"<img src='{img_seg}' alt='{nome_seg}' "
             f"style='width:{tamanho}px;height:{tamanho}px;object-fit:contain;"
             "border-radius:12px;background:#ffffff;padding:3px;flex-shrink:0;"
-            "border:1px solid rgba(168,85,247,0.4);'/>"
+            "border:1px solid rgba(138,184,216,0.45);'/>"
         )
     else:
         bloco_img = (
             f"<div style='width:{tamanho}px;height:{tamanho}px;border-radius:12px;"
-            "background:rgba(138,5,190,0.22);display:flex;align-items:center;"
+            "background:rgba(61,82,160,0.28);display:flex;align-items:center;"
             "justify-content:center;font-size:22px;flex-shrink:0;"
-            "border:1px solid rgba(168,85,247,0.35);'>🏷️</div>"
+            "border:1px solid rgba(138,184,216,0.35);'>📉</div>"
         )
 
     sub_html = (
-        f"<div style='font-size:0.86rem;color:#DDD6FE;margin-top:4px;'>{extra_badge_html}{sub_seg}{badge_html}</div>"
+        f"<div style='font-size:0.86rem;color:#8AB8D8;margin-top:4px;'>{extra_badge_html}{sub_seg}{badge_html}</div>"
         if (sub_seg or badge_html or extra_badge_html)
         else ""
     )
@@ -695,8 +578,8 @@ def _render_cards_ofertas(ofertas: list) -> None:
         with st.container(border=True):
             st.markdown(f"**{of['loja']}** · **{formatar_brl(of['preco'])}**")
             st.caption(f"Fonte: {of.get('fonte', of['loja'])}")
-            rotulo = "🔗 Ver no Google" if "google.com" in of.get("url", "") else "🔗 Ir para a Loja"
-            st.link_button(rotulo, of["url"], use_container_width=True)
+            rotulo = "🔗 Ver no Google" if "google.com" in u else "🔗 Ir para a Loja"
+            st.link_button(rotulo, u, use_container_width=True)
 
 
 def render_lista_ofertas_expansiveis(ofertas: list) -> None:
@@ -726,7 +609,7 @@ def registrar_busca_recente(termo: str) -> None:
     st.session_state["buscas_recentes"] = hist[:4]
 
 
-# --- SIDEBAR (oculta por padrão no celular) ---
+# --- SIDEBAR ---
 with st.sidebar:
     st.subheader("⚡ Ações Rápidas")
     if st.button("🔄 Atualizar Todos os Preços", use_container_width=True):
@@ -734,8 +617,6 @@ with st.sidebar:
         if not produtos:
             st.info("Nenhum produto cadastrado.")
         else:
-            atualizados = 0
-            falhas = 0
             progresso = st.progress(0)
             for idx, prod in enumerate(produtos):
                 res = checar_e_atualizar_media_seguro(
@@ -745,26 +626,10 @@ with st.sidebar:
                 )
                 if res.get("imagem_url") and not prod.get("imagem_url"):
                     atualizar_imagem_seguro(prod["id"], res["imagem_url"])
-                for hw in res.get("historico_web", []):
-                    registrar_preco_seguro(
-                        prod["id"],
-                        hw["preco"],
-                        fonte=hw["fonte"],
-                        url_oferta=hw["url"],
-                        coletado_em=hw["data"],
-                    )
-                if res["sucesso"]:
-                    registrar_preco_seguro(
-                        prod["id"],
-                        res["preco"],
-                        fonte=prod.get("loja") or res["loja"],
-                        url_oferta=prod["url"],
-                    )
-                    atualizados += 1
-                else:
-                    falhas += 1
+                if res.get("sucesso"):
+                    registrar_preco_seguro(prod["id"], res["preco"], fonte=res.get("loja", "Ao Vivo"), url_oferta=prod["url"])
                 progresso.progress((idx + 1) / len(produtos))
-            st.toast(f"Atualizados: {atualizados} | Sem leitura: {falhas}")
+            st.toast("Preços atualizados!")
             st.rerun()
 
     if st.button("🧪 Carregar Dados de Exemplo", use_container_width=True):
@@ -775,21 +640,21 @@ with st.sidebar:
             st.info("Já existem produtos cadastrados no banco.")
 
 
-# --- CONTEÚDO PRINCIPAL MOBILE-FIRST ---
+# --- LOGOTIPO MAI$BARATO (Azul Marinho + Azul Celeste + Amarelo-Lima) ---
 st.markdown(
     """
     <div class="brand-header">
         <svg width="60" height="60" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" style="flex-shrink:0;">
             <defs>
-                <linearGradient id="mbGrad" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
-                    <stop offset="0%" stop-color="#8A05BE"/>
-                    <stop offset="100%" stop-color="#C084FC"/>
+                <linearGradient id="mbNavy" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#273B7A"/>
+                    <stop offset="100%" stop-color="#3D52A0"/>
                 </linearGradient>
             </defs>
-            <rect width="60" height="60" rx="14" fill="url(#mbGrad)"/>
+            <rect width="48" height="48" rx="14" fill="url(#mbNavy)" stroke="#8AB8D8" stroke-opacity="0.35"/>
             <path d="M11 16L20 25L26 19L35 28" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M27 29H36V20" stroke="#34D399" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="35" cy="28" r="2.2" fill="#34D399"/>
+            <path d="M27 29H36V20" stroke="#D2DE5A" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="35" cy="28" r="2.2" fill="#D2DE5A"/>
         </svg>
         <div>
             <div class="brand-title">Mai<span class="brand-dollar">$</span><span class="brand-barato">Barato</span></div>
@@ -801,14 +666,11 @@ st.markdown(
 )
 
 if not obter_chave_segura("SERPER_API_KEY") or not obter_chave_segura("GEMINI_API_KEY"):
-    st.info(
-        "🔐 Configure **SERPER_API_KEY** e **GEMINI_API_KEY** em "
-        "**Settings > Secrets** no Streamlit Cloud (ou no `.env` local)."
-    )
+    st.info("🔐 Configure **SERPER_API_KEY** e **GEMINI_API_KEY** em **Settings > Secrets** no Streamlit Cloud (ou no `.env`).")
 
 aba_atual = st.radio(
     "Navegação",
-    ["🔍 Buscar", "📊 Monitorados"],
+    ["🔍 Buscar", "📊 Monitorados", "🔥 Sugestões"],
     horizontal=True,
     label_visibility="collapsed",
 )
@@ -818,15 +680,16 @@ if aba_atual != st.session_state.get("aba_anterior"):
     if aba_atual == "📊 Monitorados":
         st.session_state["precisa_atualizar_monitorados"] = True
 
+
+# === ABA 1: BUSCAR ===
 if aba_atual == "🔍 Buscar":
     termo_busca = st.text_input(
         "O que você procura?",
-        placeholder="Ex: kit meias cano curto, Demaquilante Bioré...",
+        placeholder="Ex: kit 2 travesseiros, Demaquilante Bioré...",
         label_visibility="collapsed",
     )
     pesquisar = st.button("🔍 Buscar no Mai$Barato", use_container_width=True)
 
-    # Histórico rápido de buscas recentes (1 toque no celular)
     recentes = st.session_state.get("buscas_recentes", [])
     if recentes:
         st.caption("Buscas recentes:")
@@ -840,35 +703,64 @@ if aba_atual == "🔍 Buscar":
                     st.session_state["busca_aberta_idx"] = None
                     st.rerun()
 
-
-    with st.expander("📷 Buscar por Foto (Câmera ou Galeria)", expanded=False):
+    # Busca por foto reformulada (suporta galeria/câmera + fallback direto por URL de imagem)
+    with st.expander("📷 Buscar por Foto (Galeria, Câmera ou Link)", expanded=False):
         foto_up = st.file_uploader(
-            "Escolha uma foto ou tire com a câmera do celular",
+            "Envie uma foto da galeria ou tire com a câmera",
             type=["jpg", "jpeg", "png", "webp"],
-            key="uploader_foto_leve",
-            label_visibility="collapsed",
+            key="uploader_foto_v2",
         )
+        url_img_direta = st.text_input(
+            "Ou cole o link (URL) de uma imagem do produto:",
+            placeholder="https://...",
+            key="url_foto_direta",
+        )
+
         if foto_up is not None:
             img_bytes = foto_up.getvalue()
-            c_prev, c_act = st.columns([1, 3])
-            with c_prev:
-                st.image(img_bytes, width=84)
-            with c_act:
-                if st.button("✨ Identificar Produto e Buscar", key="btn_foto_leve", use_container_width=True):
+            if not img_bytes:
+                st.warning("O navegador do celular enviou um arquivo vazio. Tente selecionar uma foto salva na Galeria.")
+            else:
+                c_prev, c_act = st.columns([1, 3])
+                with c_prev:
+                    st.image(img_bytes, width=84)
+                with c_act:
+                    if st.button("✨ Identificar Foto e Buscar", key="btn_foto_up_v2", use_container_width=True):
+                        gemini_key = obter_chave_segura("GEMINI_API_KEY")
+                        with st.spinner("Identificando produto na foto..."):
+                            id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
+                        if id_res["sucesso"]:
+                            termo_foto = id_res["nome"]
+                            registrar_busca_recente(termo_foto)
+                            with st.spinner(f"Buscando '{termo_foto}'..."):
+                                res_busca = executar_busca_ao_vivo(termo_foto)
+                            res_busca["termo_identificado"] = termo_foto
+                            st.session_state["ultima_busca"] = res_busca
+                            st.session_state["busca_aberta_idx"] = None
+                            st.rerun()
+                        else:
+                            st.warning(id_res["erro"])
+
+        elif url_img_direta.strip().startswith(("http://", "https://")):
+            if st.button("✨ Identificar Link da Imagem e Buscar", key="btn_foto_url_v2", use_container_width=True):
+                try:
+                    r_img = requests.get(url_img_direta.strip(), timeout=8)
+                    r_img.raise_for_status()
                     gemini_key = obter_chave_segura("GEMINI_API_KEY")
-                    with st.spinner("Lendo produto na foto..."):
-                        id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
+                    with st.spinner("Identificando produto..."):
+                        id_res = reconhecer_foto_seguro(r_img.content, gemini_key)
                     if id_res["sucesso"]:
                         termo_foto = id_res["nome"]
                         registrar_busca_recente(termo_foto)
-                        with st.spinner(f"Buscando '{termo_foto}'..."):
-                            res_busca = executar_busca_ao_vivo(termo_foto)
+                        res_busca = executar_busca_ao_vivo(termo_foto)
                         res_busca["termo_identificado"] = termo_foto
                         st.session_state["ultima_busca"] = res_busca
                         st.session_state["busca_aberta_idx"] = None
                         st.rerun()
                     else:
                         st.warning(id_res["erro"])
+                except Exception as exc:
+                    st.warning(f"Não foi possível baixar a imagem do link: {exc}")
 
     if pesquisar and termo_busca.strip():
         registrar_busca_recente(termo_busca)
@@ -885,7 +777,7 @@ if aba_atual == "🔍 Buscar":
             grupos = res_salvo.get("grupos", [])
             eh_gen = res_salvo.get("generica", False)
             termo_id = res_salvo.get("termo_identificado")
-            aviso_ord = "Melhores avaliações e mais vendidos" if eh_gen else "Menor preço"
+            aviso_ord = "Melhores avaliações e indicações de IA" if eh_gen else "Menor preço"
             if termo_id:
                 st.success(f"📷 **{termo_id}** · {len(grupos)} resultado(s)")
             else:
@@ -928,10 +820,7 @@ if aba_atual == "🔍 Buscar":
                         st.rerun()
 
                     if aberto_busca:
-                        st.caption(
-                            f"Média: {formatar_brl(grupo['media_ofertas'])} · "
-                            f"{qtd_on} online · {qtd_fis} Irati - PR"
-                        )
+                        st.caption(f"Média: {formatar_brl(grupo['media_ofertas'])} · {qtd_on} online · {qtd_fis} Irati - PR")
 
                         if st.button("➕ Monitorar Produto", key=f"mon_grp_{idx}", use_container_width=True):
                             if "imagens_cache" not in st.session_state:
@@ -948,29 +837,18 @@ if aba_atual == "🔍 Buscar":
                             st.session_state[f"ofertas_ao_vivo_{pid}"] = grupo["ofertas"]
                             agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             for of in reversed(sorted(grupo["ofertas"], key=lambda x: x["preco"])):
-                                registrar_preco_seguro(
-                                    pid,
-                                    of["preco"],
-                                    fonte=of["loja"],
-                                    url_oferta=of["url"],
-                                    coletado_em=agora_lote,
-                                )
+                                registrar_preco_seguro(pid, of["preco"], fonte=of["loja"], url_oferta=of["url"], coletado_em=agora_lote)
                             if buscar_historico_web:
                                 serper_key = obter_chave_segura("SERPER_API_KEY")
                                 for hw in buscar_historico_web(grupo["nome"], serper_api_key=serper_key):
-                                    registrar_preco_seguro(
-                                        pid,
-                                        hw["preco"],
-                                        fonte=hw["fonte"],
-                                        url_oferta=hw["url"],
-                                        coletado_em=hw["data"],
-                                    )
+                                    registrar_preco_seguro(pid, hw["preco"], fonte=hw["fonte"], url_oferta=hw["url"], coletado_em=hw["data"])
                             st.toast(f"'{grupo['nome'][:30]}' salvo em Monitorados!")
                             st.rerun()
 
                         render_lista_ofertas_expansiveis(grupo["ofertas"])
 
 
+# === ABA 2: MONITORADOS ===
 elif aba_atual == "📊 Monitorados":
     agora_ts = time.time()
     ultimo_auto_ts = st.session_state.get("ultimo_auto_ts", 0)
@@ -995,26 +873,14 @@ elif aba_atual == "📊 Monitorados":
                                 if ofertas_r:
                                     st.session_state[f"ofertas_ao_vivo_{pid_res}"] = ofertas_r
                                     for of in reversed(sorted(ofertas_r[:4], key=lambda x: x["preco"])):
-                                        registrar_preco_seguro(
-                                            pid_res,
-                                            of["preco"],
-                                            fonte=of["loja"],
-                                            url_oferta=of["url"],
-                                            coletado_em=agora_lote,
-                                        )
+                                        registrar_preco_seguro(pid_res, of["preco"], fonte=of["loja"], url_oferta=of["url"], coletado_em=agora_lote)
                                 else:
-                                    registrar_preco_seguro(
-                                        pid_res,
-                                        res["preco"],
-                                        fonte=res.get("loja", "Ao Vivo"),
-                                        url_oferta=res.get("url", ""),
-                                        coletado_em=agora_lote,
-                                    )
+                                    registrar_preco_seguro(pid_res, res["preco"], fonte=res.get("loja", "Ao Vivo"), url_oferta=res.get("url", ""), coletado_em=agora_lote)
                         except Exception:
                             continue
             st.session_state["ultimo_auto_ts"] = time.time()
             st.toast("Preços atualizados!")
-    # Cadastro rápido por URL direto na tela (sem precisar abrir menu lateral no celular)
+
     with st.expander("➕ Adicionar Produto por URL", expanded=False):
         with st.form("form_novo_produto_mobile", clear_on_submit=True):
             nome_input = st.text_input("Nome do produto", placeholder="Ex: SSD NVMe 1TB")
@@ -1030,34 +896,13 @@ elif aba_atual == "📊 Monitorados":
                 else:
                     alvo = alvo_input if alvo_input > 0 else None
                     with st.spinner("Consultando preço e histórico..."):
-                        res_url = checar_e_atualizar_media_seguro(
-                            url_input,
-                            nome_produto=nome_input,
-                            imagem_referencia_url=img_input.strip(),
-                        )
+                        res_url = checar_e_atualizar_media_seguro(url_input, nome_produto=nome_input, imagem_referencia_url=img_input.strip())
                     img_final = img_input.strip() or res_url.get("imagem_url", "")
-                    pid = salvar_produto_seguro(
-                        nome=nome_input,
-                        url=url_input,
-                        loja=loja_input,
-                        preco_alvo=alvo,
-                        imagem_url=img_final,
-                    )
+                    pid = salvar_produto_seguro(nome=nome_input, url=url_input, loja=loja_input, preco_alvo=alvo, imagem_url=img_final)
                     for hw in res_url.get("historico_web", []):
-                        registrar_preco_seguro(
-                            pid,
-                            hw["preco"],
-                            fonte=hw["fonte"],
-                            url_oferta=hw["url"],
-                            coletado_em=hw["data"],
-                        )
+                        registrar_preco_seguro(pid, hw["preco"], fonte=hw["fonte"], url_oferta=hw["url"], coletado_em=hw["data"])
                     if res_url["sucesso"]:
-                        registrar_preco_seguro(
-                            pid,
-                            res_url["preco"],
-                            fonte=loja_input.strip() or res_url["loja"],
-                            url_oferta=url_input,
-                        )
+                        registrar_preco_seguro(pid, res_url["preco"], fonte=loja_input.strip() or res_url["loja"], url_oferta=url_input)
                         st.toast(f"Salvo! Preço: {formatar_brl(res_url['preco'])}")
                     else:
                         st.toast("Produto salvo!")
@@ -1093,44 +938,23 @@ elif aba_atual == "📊 Monitorados":
 
                     if st.button("🔄 Checar Ao Vivo e Atualizar Média", key=f"chk_{p['id']}", use_container_width=True):
                         with st.spinner("Consultando lojas online, Irati/PR e histórico na web..."):
-                            res = checar_e_atualizar_media_seguro(
-                                p["url"],
-                                nome_produto=p["nome"],
-                                imagem_referencia_url=img_final,
-                            )
+                            res = checar_e_atualizar_media_seguro(p["url"], nome_produto=p["nome"], imagem_referencia_url=img_final)
                         if res.get("imagem_url") and not img_final:
                             atualizar_imagem_seguro(p["id"], res["imagem_url"])
 
                         for hw in res.get("historico_web", []):
-                            registrar_preco_seguro(
-                                p["id"],
-                                hw["preco"],
-                                fonte=hw["fonte"],
-                                url_oferta=hw["url"],
-                                coletado_em=hw["data"],
-                            )
+                            registrar_preco_seguro(p["id"], hw["preco"], fonte=hw["fonte"], url_oferta=hw["url"], coletado_em=hw["data"])
 
                         ofertas_enc = res.get("ofertas_encontradas", [])
                         if ofertas_enc:
                             st.session_state[f"ofertas_ao_vivo_{p['id']}"] = ofertas_enc
                             agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             for of in reversed(sorted(ofertas_enc[:5], key=lambda x: x["preco"])):
-                                registrar_preco_seguro(
-                                    p["id"],
-                                    of["preco"],
-                                    fonte=of["loja"],
-                                    url_oferta=of["url"],
-                                    coletado_em=agora_lote,
-                                )
+                                registrar_preco_seguro(p["id"], of["preco"], fonte=of["loja"], url_oferta=of["url"], coletado_em=agora_lote)
                             st.toast(f"Atualizado! {len(ofertas_enc)} loja(s) encontrada(s).")
                             st.rerun()
                         elif res["sucesso"]:
-                            registrar_preco_seguro(
-                                p["id"],
-                                res["preco"],
-                                fonte=res["loja"] or p.get("loja") or "Ao Vivo",
-                                url_oferta=p["url"],
-                            )
+                            registrar_preco_seguro(p["id"], res["preco"], fonte=res["loja"] or p.get("loja") or "Ao Vivo", url_oferta=p["url"])
                             st.toast(f"Novo preço: {formatar_brl(res['preco'])}")
                             st.rerun()
                         else:
@@ -1138,10 +962,7 @@ elif aba_atual == "📊 Monitorados":
 
                     if stats["total_registros"] > 0:
                         render_metricas_2x2(stats)
-                        st.caption(
-                            f"Base: {stats['total_registros']} coleta(s) · "
-                            f"Última: {formatar_data_curta(stats['ultima_atualizacao'])}"
-                        )
+                        st.caption(f"Base: {stats['total_registros']} coleta(s) · Última: {formatar_data_curta(stats['ultima_atualizacao'])}")
                     else:
                         st.info("Sem registros ainda. Clique em **🔄 Checar Ao Vivo e Atualizar Média**.")
 
@@ -1156,3 +977,95 @@ elif aba_atual == "📊 Monitorados":
                         st.session_state["produto_aberto_id"] = None
                         st.toast("Produto removido.")
                         st.rerun()
+
+
+# === ABA 3: SUGESTÕES DINÂMICAS E PROMOÇÕES ===
+elif aba_atual == "🔥 Sugestões":
+    st.subheader("Promoções e Sugestões para Você")
+    st.caption("Lista dinâmica gerada a partir dos seus produtos monitorados, destacando quedas históricas e ofertas relacionadas.")
+
+    produtos_mon = listar_produtos()
+    if not produtos_mon:
+        st.info("Adicione pelo menos 1 produto em **📊 Monitorados** para receber sugestões personalizadas de promoções.")
+    else:
+        # 1. Monitorados que estão no menor preço histórico ou em queda
+        em_alta_oportunidade = []
+        for p in produtos_mon:
+            stats = calcular_estatisticas(p["id"])
+            atual = stats.get("preco_atual")
+            minimo = stats.get("preco_minimo")
+            media = stats.get("media_historica")
+            if atual is not None and media:
+                diff = ((atual - media) / media) * 100
+                if (minimo is not None and atual <= minimo) or diff <= -5.0:
+                    em_alta_oportunidade.append((p, stats, diff))
+
+        if em_alta_oportunidade:
+            st.markdown("#### 🎯 Seus Monitorados em Promoção Agora")
+            for p, stats, diff in em_alta_oportunidade:
+                badge = "<span class='badge-oportunidade badge-bom'>🔥 Menor preço histórico</span>" if stats["preco_atual"] <= stats["preco_minimo"] else f"<span class='badge-oportunidade badge-bom'>{diff:+.1f}% vs média</span>"
+                with st.container(border=True):
+                    render_cabecalho_produto(
+                        p["nome"],
+                        f"Agora: {formatar_brl(stats['preco_atual'])} (Média: {formatar_brl(stats['media_historica'])})",
+                        p.get("imagem_url", ""),
+                        tamanho=54,
+                        badge_html=badge,
+                    )
+                    st.link_button("🔗 Aproveitar Oferta", p["url"], use_container_width=True)
+
+        # 2. Sugestões dinâmicas de novos produtos similares em promoção
+        st.markdown("#### ✨ Novos Produtos Recomendados em Oferta")
+        assinatura_mon = tuple(p["id"] for p in produtos_mon)
+
+        col_rf, _ = st.columns([2, 1])
+        atualizar_sug = st.button("🔄 Buscar Novas Promoções Baseadas nos Monitorados", use_container_width=True)
+
+        if atualizar_sug or st.session_state.get("sugestoes_assinatura") != assinatura_mon:
+            serper_key = obter_chave_segura("SERPER_API_KEY")
+            gemini_key = obter_chave_segura("GEMINI_API_KEY")
+            if buscar_sugestoes_personalizadas is not None:
+                with st.spinner("Analisando seus monitorados e buscando promoções na web..."):
+                    lista_sug = buscar_sugestoes_personalizadas(
+                        [p["nome"] for p in produtos_mon],
+                        serper_api_key=serper_key,
+                        gemini_api_key=gemini_key,
+                    )
+                st.session_state["sugestoes_lista"] = lista_sug
+                st.session_state["sugestoes_assinatura"] = assinatura_mon
+
+        sugestoes = st.session_state.get("sugestoes_lista", [])
+        if not sugestoes:
+            st.info("Toque em **🔄 Buscar Novas Promoções** para carregar recomendações baseadas nos seus itens.")
+        else:
+            for idx, sug in enumerate(sugestoes):
+                badge_desc = (
+                    f"<span class='badge-oportunidade badge-bom'>{sug['desconto_pct']:+.1f}% vs mercado</span>"
+                    if sug.get("desconto_pct", 0) < -3.0
+                    else ""
+                )
+                extra_b = formatar_badge_avaliacao(sug.get("nota"), sug.get("avaliacoes", 0))
+                with st.container(border=True):
+                    render_cabecalho_produto(
+                        sug["nome"],
+                        f"{formatar_brl(sug['preco'])} em {sug['loja']}",
+                        sug.get("imagem_url", ""),
+                        tamanho=56,
+                        badge_html=badge_desc,
+                        extra_badge_html=extra_b,
+                    )
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.link_button("🔗 Abrir Oferta", sug["url"], use_container_width=True)
+                    with c2:
+                        if st.button("➕ Monitorar", key=f"mon_sug_{idx}", use_container_width=True):
+                            pid = salvar_produto_seguro(
+                                nome=sug["nome"],
+                                url=sug["url"],
+                                loja=sug["loja"],
+                                imagem_url=sug.get("imagem_url", ""),
+                            )
+                            for of in sug.get("ofertas", []):
+                                registrar_preco_seguro(pid, of["preco"], fonte=of["loja"], url_oferta=of["url"])
+                            st.toast(f"'{sug['nome'][:30]}' adicionado aos Monitorados!")
+                            st.rerun()

@@ -1,16 +1,27 @@
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 DB_PATH = Path(__file__).parent / "precos.db"
 
 
-def get_connection(db_path: Path = DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(db_path)
+@contextmanager
+def get_connection(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(db_path, timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA busy_timeout = 10000;")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _garantir_coluna(conn: sqlite3.Connection, tabela: str, coluna: str, definicao: str) -> None:
@@ -43,6 +54,9 @@ def init_db(db_path: Path = DB_PATH) -> None:
                 coletado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (produto_id) REFERENCES produtos (id) ON DELETE CASCADE
             );
+
+            CREATE INDEX IF NOT EXISTS idx_hist_prod_data
+            ON historico_precos (produto_id, coletado_em, preco);
             """
         )
         _garantir_coluna(conn, "produtos", "imagem_url", "TEXT DEFAULT ''")
@@ -131,15 +145,60 @@ def registrar_preco(
     db_path: Path = DB_PATH,
 ) -> int:
     timestamp = coletado_em or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    preco_arred = round(float(preco), 2)
+    dia = timestamp[:10]
     with get_connection(db_path) as conn:
+        dup = conn.execute(
+            """
+            SELECT id FROM historico_precos
+            WHERE produto_id = ? AND preco = ? AND fonte = ? AND SUBSTR(coletado_em, 1, 10) = ?
+            LIMIT 1
+            """,
+            (produto_id, preco_arred, fonte, dia),
+        ).fetchone()
+        if dup:
+            return dup["id"]
+
         cursor = conn.execute(
             """
             INSERT INTO historico_precos (produto_id, preco, fonte, url_oferta, coletado_em)
             VALUES (?, ?, ?, ?, ?)
             """,
-            (produto_id, round(float(preco), 2), fonte, url_oferta.strip(), timestamp),
+            (produto_id, preco_arred, fonte, url_oferta.strip(), timestamp),
         )
         return cursor.lastrowid
+
+
+def registrar_precos_em_lote(
+    produto_id: int,
+    itens: List[Tuple[float, str, str, Optional[str]]],
+    db_path: Path = DB_PATH,
+) -> None:
+    """Insere múltiplos preços em uma única transação evitando duplicatas no mesmo dia."""
+    if not itens:
+        return
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_connection(db_path) as conn:
+        for preco, fonte, url_oferta, coletado_em in itens:
+            ts = coletado_em or agora
+            preco_arred = round(float(preco), 2)
+            dia = ts[:10]
+            dup = conn.execute(
+                """
+                SELECT id FROM historico_precos
+                WHERE produto_id = ? AND preco = ? AND fonte = ? AND SUBSTR(coletado_em, 1, 10) = ?
+                LIMIT 1
+                """,
+                (produto_id, preco_arred, fonte, dia),
+            ).fetchone()
+            if not dup:
+                conn.execute(
+                    """
+                    INSERT INTO historico_precos (produto_id, preco, fonte, url_oferta, coletado_em)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (produto_id, preco_arred, fonte, (url_oferta or "").strip(), ts),
+                )
 
 
 def obter_historico(produto_id: int, db_path: Path = DB_PATH) -> List[Dict]:
@@ -157,10 +216,6 @@ def obter_historico(produto_id: int, db_path: Path = DB_PATH) -> List[Dict]:
 
 
 def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
-    """
-    Calcula estatísticas completas incluindo média histórica saneada e as datas
-    exatas em que ocorreram o menor e o maior preço.
-    """
     with get_connection(db_path) as conn:
         rows = conn.execute(
             """
@@ -188,8 +243,8 @@ def calcular_estatisticas(produto_id: int, db_path: Path = DB_PATH) -> Dict:
 
     precos = [float(r["preco"]) for r in rows]
     total = len(precos)
-    ultima_data = rows[-1]['coletado_em']
-    precos_ultima_data = [float(r['preco']) for r in rows if r['coletado_em'] == ultima_data]
+    ultima_data = rows[-1]["coletado_em"]
+    precos_ultima_data = [float(r["preco"]) for r in rows if r["coletado_em"] == ultima_data]
     preco_atual = min(precos_ultima_data)
     precos_ord = sorted(precos)
 
@@ -265,15 +320,14 @@ def carregar_dados_exemplo(db_path: Path = DB_PATH) -> bool:
             db_path=db_path,
         )
         total = len(item["precos"])
-        for idx, (preco, fonte) in enumerate(item["precos"]):
-            data_reg = (agora - timedelta(days=(total - idx) * 3)).strftime(
-                "%Y-%m-%d %H:%M:%S"
+        lote = [
+            (
+                preco,
+                fonte,
+                "",
+                (agora - timedelta(days=(total - idx) * 3)).strftime("%Y-%m-%d %H:%M:%S"),
             )
-            registrar_preco(
-                produto_id=pid,
-                preco=preco,
-                fonte=fonte,
-                coletado_em=data_reg,
-                db_path=db_path,
-            )
+            for idx, (preco, fonte) in enumerate(item["precos"])
+        ]
+        registrar_precos_em_lote(pid, lote, db_path=db_path)
     return True

@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import quote_plus, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 from PIL import Image
 
@@ -25,7 +26,14 @@ HEADERS = {
     "Cache-Control": "no-cache",
 }
 
-TIMEOUT = 12
+TIMEOUT = 10
+
+_HTTP_SESSION = requests.Session()
+_HTTP_SESSION.headers.update(HEADERS)
+_ADAPTER = HTTPAdapter(pool_connections=20, pool_maxsize=20)
+_HTTP_SESSION.mount("http://", _ADAPTER)
+_HTTP_SESSION.mount("https://", _ADAPTER)
+
 
 LOJAS_FISICAS_IRATI_PR = {
     "magalu": "Magalu (Centro - Irati/PR)",
@@ -98,6 +106,30 @@ GEMINI_MODELOS_ATIVOS = [
 ]
 
 
+def _chamar_gemini_sdk_texto_ou_imagem(prompt: str, gemini_api_key: str, img_bytes: Optional[bytes] = None) -> str:
+    """Usa o SDK oficial google-genai quando disponível (suporta chaves AQ. e PIL.Image nativamente)."""
+    try:
+        from google import genai
+        client = genai.Client(api_key=gemini_api_key.strip())
+        contents = [prompt]
+        if img_bytes:
+            img = Image.open(BytesIO(img_bytes)).convert("RGB")
+            img.thumbnail((600, 600), Image.Resampling.BILINEAR)
+            contents = [img, prompt]
+        for modelo in GEMINI_MODELOS_ATIVOS:
+            try:
+                resp = client.models.generate_content(model=modelo, contents=contents)
+                if getattr(resp, "text", None):
+                    return resp.text.strip()
+            except Exception as e:
+                if "404" in str(e) or "NOT_FOUND" in str(e):
+                    continue
+                raise
+    except ImportError:
+        pass
+    return ""
+
+
 def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 35) -> str:
     """Chama a API do Gemini enviando a chave no cabeçalho x-goog-api-key (obrigatório para chaves AQ.)."""
     headers = {
@@ -108,7 +140,7 @@ def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 35) -
     for modelo in GEMINI_MODELOS_ATIVOS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=timeout)
             if resp.status_code == 404:
                 ultimo_erro = f"Modelo {modelo} indisponível (404)"
                 continue
@@ -128,7 +160,7 @@ def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 35) -
             continue
     # Autodescoberta de modelos ativos caso os nomes fixos retornem 404
     try:
-        r_list = requests.get(
+        r_list = _HTTP_SESSION.get(
             "https://generativelanguage.googleapis.com/v1beta/models",
             headers=headers,
             timeout=10,
@@ -144,7 +176,7 @@ def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 35) -
             candidatos.sort(key=lambda n: ("flash" not in n.lower(), n))
             for mod in candidatos[:4]:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-                resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+                resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=timeout)
                 if resp.status_code == 200:
                     data = resp.json()
                     texto = (
@@ -197,7 +229,14 @@ def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
         ]
     }
     try:
-        texto = _chamar_gemini_rest(payload, gemini_api_key, timeout=35)
+        prompt_foto = (
+            "Identifique o produto principal desta foto (marca, modelo, linha e tamanho/capacidade se visível) "
+            "para pesquisar o preço em lojas brasileiras. Responda APENAS com o nome curto e direto do produto, "
+            "sem explicações, sem aspas e sem pontuação final."
+        )
+        texto = _chamar_gemini_sdk_texto_ou_imagem(prompt_foto, gemini_api_key, img_bytes=img_bytes)
+        if not texto:
+            texto = _chamar_gemini_rest(payload, gemini_api_key, timeout=35)
         return {"sucesso": True, "nome": texto[:100], "erro": None}
     except Exception as exc:
         return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
@@ -264,7 +303,7 @@ def _baixar_imagem(url: str) -> Optional[Image.Image]:
     if not url or not str(url).startswith(("http://", "https://")):
         return None
     try:
-        resp = requests.get(url, headers=HEADERS, timeout=5)
+        resp = _HTTP_SESSION.get(url, headers=HEADERS, timeout=3.5)
         resp.raise_for_status()
         img = Image.open(BytesIO(resp.content)).convert("RGB")
         return img
@@ -330,7 +369,7 @@ def filtrar_por_similaridade_visual(
     if img_ref is None:
         return ofertas
 
-    urls_unicas = {o.get("imagem_url", "") for o in ofertas if o.get("imagem_url")}
+    urls_unicas = list({o.get("imagem_url", "") for o in ofertas if o.get("imagem_url")})[:12]
     scores_por_url: Dict[str, float] = {}
 
     with ThreadPoolExecutor(max_workers=8) as executor:
@@ -664,7 +703,7 @@ def buscar_historico_web(nome_produto: str, serper_api_key: Optional[str] = None
     headers = {"X-API-KEY": serper_key.strip(), "Content-Type": "application/json"}
 
     try:
-        resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+        resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except requests.RequestException:
@@ -711,7 +750,7 @@ def buscar_preco_url(
     eh_google = "google.com" in loja
     if not eh_google:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            resp = _HTTP_SESSION.get(url, headers=HEADERS, timeout=TIMEOUT)
             resp.raise_for_status()
             soup = BeautifulSoup(resp.text, "html.parser")
             titulo = soup.title.get_text(strip=True) if soup.title else "Produto"
@@ -807,7 +846,7 @@ def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
-    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
@@ -847,7 +886,7 @@ def _buscar_via_serper_mais_vendidos_comunidade(termo: str, api_key: str) -> Lis
     query = f'"{termo}" ("mais vendido" OR "melhor" OR "custo benefício" OR "avaliações") R$ -site:google.com'
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 15}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
-    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
@@ -891,7 +930,7 @@ def _buscar_via_serper_irati_pr(termo: str, api_key: str) -> List[Dict]:
     query = f'"{termo}" "Irati" "PR" R$ -site:google.com'
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 10}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
-    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
@@ -926,7 +965,7 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
     query = f'"{termo}" R$ -site:google.com'
     payload = {"q": query, "gl": "br", "hl": "pt-br", "num": 20}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
-    resp = requests.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
     resp.raise_for_status()
     data = resp.json()
 
@@ -976,7 +1015,7 @@ def _buscar_via_serper_lojas_diretas(termo: str, api_key: str) -> List[Dict]:
 def _buscar_via_mercadolivre_html(termo: str, max_resultados: int) -> List[Dict]:
     slug = quote_plus(termo).replace("+", "-")
     url = f"https://lista.mercadolivre.com.br/{slug}"
-    resp = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.get(url, headers=HEADERS, timeout=TIMEOUT)
     if resp.status_code != 200:
         return []
 
@@ -1040,15 +1079,22 @@ def buscar_precos_web(
             tarefas.append(executor.submit(_buscar_via_serper_shopping, termo, serper_key, max_resultados))
             tarefas.append(executor.submit(_buscar_via_serper_lojas_diretas, termo, serper_key))
             tarefas.append(executor.submit(_buscar_via_serper_irati_pr, termo, serper_key))
+            fut_ia = None
             if generica:
                 tarefas.append(executor.submit(_buscar_via_serper_shopping, f"{termo} mais vendido", serper_key, 25))
                 tarefas.append(executor.submit(_buscar_via_serper_mais_vendidos_comunidade, termo, serper_key))
                 if gemini_api_key:
-                    indicados_ia = sugerir_produtos_ia(termo, gemini_api_key)
-                    for ind in indicados_ia:
-                        tarefas.append(executor.submit(_buscar_via_serper_shopping, ind, serper_key, 8))
+                    fut_ia = executor.submit(sugerir_produtos_ia, termo, gemini_api_key)
 
         tarefas.append(executor.submit(_buscar_via_mercadolivre_html, termo, 10))
+
+        if fut_ia is not None:
+            try:
+                indicados_ia = fut_ia.result(timeout=8)
+                for ind in indicados_ia:
+                    tarefas.append(executor.submit(_buscar_via_serper_shopping, ind, serper_key, 8))
+            except Exception:
+                indicados_ia = []
 
         resultados_brutos: List[Dict] = []
         for fut in as_completed(tarefas):
@@ -1148,7 +1194,7 @@ def checagem_rapida_monitorado(nome_produto: str, url: str = "", serper_api_key:
 
     if url and "google.com" not in url:
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=5)
+            resp = _HTTP_SESSION.get(url, headers=HEADERS, timeout=3.5)
             if resp.status_code == 200:
                 soup = BeautifulSoup(resp.text, "html.parser")
                 preco = (
@@ -1164,3 +1210,79 @@ def checagem_rapida_monitorado(nome_produto: str, url: str = "", serper_api_key:
             pass
 
     return {"sucesso": False, "preco": None, "loja": "", "url": url, "ofertas": []}
+
+
+def buscar_sugestoes_personalizadas(
+    nomes_monitorados: List[str],
+    serper_api_key: str = "",
+    gemini_api_key: str = "",
+) -> List[Dict]:
+    """
+    Gera sugestões dinâmicas de produtos relacionados aos atuais monitorados
+    que estejam com bom preço / promoção ou menor preço recente.
+    """
+    if not nomes_monitorados or not serper_api_key:
+        return []
+
+    termos_sugeridos: List[str] = []
+    if gemini_api_key:
+        lista_str = "; ".join(nomes_monitorados[:8])
+        prompt = (
+            f"Com base nestes produtos que o usuário acompanha ({lista_str}), "
+            "sugira 4 produtos relacionados, complementares ou concorrentes diretos muito bem avaliados "
+            "no Brasil que costumam ter boas promoções. Responda APENAS com os 4 nomes curtos, um por linha."
+        )
+        try:
+            resp_txt = _chamar_gemini_sdk_texto_ou_imagem(prompt, gemini_api_key)
+            if not resp_txt:
+                resp_txt = _chamar_gemini_rest(
+                    {"contents": [{"parts": [{"text": prompt}]}]},
+                    gemini_api_key,
+                    timeout=15,
+                )
+            termos_sugeridos = [
+                re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
+                for l in resp_txt.splitlines()
+                if len(l.strip()) >= 5
+            ][:4]
+        except Exception:
+            termos_sugeridos = []
+
+    # Fallback se não houver resposta da IA: busca variações/promoções dos próprios monitorados
+    if not termos_sugeridos:
+        termos_sugeridos = [f"{n} promoção" for n in nomes_monitorados[:3]]
+
+    sugestoes: List[Dict] = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {ex.submit(_buscar_via_serper_shopping, t, serper_api_key, 8): t for t in termos_sugeridos}
+        for fut in as_completed(futs):
+            termo_orig = futs[fut]
+            try:
+                ofertas = fut.result()
+                if not ofertas:
+                    continue
+                ofertas.sort(key=lambda x: x["preco"])
+                melhor = ofertas[0]
+                precos = [o["preco"] for o in ofertas]
+                media_atual = round(sum(precos) / len(precos), 2)
+                desconto_pct = round(((melhor["preco"] - media_atual) / media_atual) * 100, 1) if media_atual > 0 else 0.0
+                sugestoes.append(
+                    {
+                        "nome": melhor["titulo"],
+                        "termo_base": termo_orig,
+                        "preco": melhor["preco"],
+                        "media_mercado": media_atual,
+                        "desconto_pct": desconto_pct,
+                        "loja": melhor["loja"],
+                        "url": melhor["url"],
+                        "imagem_url": melhor.get("imagem_url", ""),
+                        "nota": melhor.get("nota"),
+                        "avaliacoes": melhor.get("avaliacoes", 0),
+                        "ofertas": ofertas[:5],
+                    }
+                )
+            except Exception:
+                continue
+
+    sugestoes.sort(key=lambda x: x["desconto_pct"])
+    return sugestoes
