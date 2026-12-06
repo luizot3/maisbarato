@@ -1107,3 +1107,60 @@ def buscar_precos_web(
         "indicados_ia": indicados_ia if (generica and gemini_api_key) else [],
         "erro": None,
     }
+
+
+def ler_codigo_barras_foto(img_bytes: bytes) -> str:
+    """Tenta ler código de barras (EAN-13/UPC) da foto enviada pela câmera."""
+    try:
+        import zxingcpp
+        img = Image.open(BytesIO(img_bytes)).convert("RGB")
+        resultados = zxingcpp.read_barcodes(img)
+        for res in resultados:
+            if res.text and res.text.strip().isdigit() and len(res.text.strip()) >= 8:
+                return res.text.strip()
+    except Exception:
+        pass
+    return ""
+
+
+def checagem_rapida_monitorado(nome_produto: str, url: str = "", serper_api_key: str = "") -> Dict:
+    """
+    Checagem ultrarrápida (<= 4s) usada na atualização automática ao abrir a aba Monitorados.
+    Evita downloads de imagens e histórico pesado para manter o app fluido no celular.
+    """
+    serper_key = serper_api_key or os.getenv("SERPER_API_KEY", "")
+    if serper_key and nome_produto.strip():
+        try:
+            ofertas = _buscar_via_serper_shopping(nome_produto, serper_key, max_resultados=10)
+            ofertas_rel = filtrar_por_relevancia(nome_produto, ofertas, precisao_minima=0.75) or ofertas
+            if ofertas_rel:
+                ofertas_rel.sort(key=lambda x: x["preco"])
+                melhor = ofertas_rel[0]
+                return {
+                    "sucesso": True,
+                    "preco": melhor["preco"],
+                    "loja": melhor["loja"],
+                    "url": melhor["url"],
+                    "ofertas": ofertas_rel[:5],
+                }
+        except Exception:
+            pass
+
+    if url and "google.com" not in url:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=5)
+            if resp.status_code == 200:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                preco = (
+                    _extrair_preco_json_ld(soup)
+                    or _extrair_preco_meta(soup)
+                    or _extrair_preco_seletores(soup)
+                    or _extrair_preco_scripts_json(resp.text)
+                )
+                if preco:
+                    loja = urlparse(url).netloc.replace("www.", "")
+                    return {"sucesso": True, "preco": preco, "loja": loja, "url": url, "ofertas": []}
+        except Exception:
+            pass
+
+    return {"sucesso": False, "preco": None, "loja": "", "url": url, "ofertas": []}

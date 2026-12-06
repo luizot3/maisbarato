@@ -2,6 +2,8 @@ import base64
 import html
 import inspect
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from io import BytesIO
 
@@ -29,16 +31,18 @@ except ImportError:
     buscar_historico_web = None
 
 try:
-    from scraper import gerar_dica_compra_ia, identificar_produto_por_foto
+    from scraper import checagem_rapida_monitorado, gerar_dica_compra_ia, identificar_produto_por_foto, ler_codigo_barras_foto
 except ImportError:
     identificar_produto_por_foto = None
     gerar_dica_compra_ia = None
+    ler_codigo_barras_foto = None
+    checagem_rapida_monitorado = None
 
 load_dotenv()
 
 st.set_page_config(
-    page_title="Rastreador de Preços",
-    page_icon="🏷️",
+    page_title="Mai$Barato — Comparador de Preços",
+    page_icon="📉",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -49,26 +53,121 @@ init_db()
 st.markdown(
     """
     <style>
+    /* --- DESIGN SYSTEM MAI$BARATO (Dark Nubank + Clareza de Buscador Mobile) --- */
     .stApp {
-        background: radial-gradient(circle at top right, #1D1030 0%, #0D0A14 48%, #09070E 100%);
+        background: radial-gradient(circle at 85% 0%, #241042 0%, #0E0A17 42%, #08060D 100%);
         color: #F5F3FF;
     }
     .block-container {
-        padding-top: 1.4rem !important;
-        padding-bottom: 3rem !important;
-        max-width: 780px;
+        padding-top: 1.2rem !important;
+        padding-bottom: 3.2rem !important;
+        max-width: 760px;
     }
+
+    /* Header / Logotipo */
+    .brand-header {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 8px 2px 14px 2px;
+        margin-bottom: 4px;
+        border-bottom: 1px solid rgba(168, 85, 247, 0.18);
+    }
+    .brand-title {
+        font-size: 1.9rem;
+        font-weight: 800;
+        letter-spacing: -0.03em;
+        line-height: 1.05;
+        color: #FFFFFF;
+    }
+    .brand-dollar {
+        color: #34D399;
+        text-shadow: 0 0 18px rgba(52, 211, 153, 0.50);
+        font-weight: 900;
+    }
+    .brand-barato {
+        color: #E9D5FF;
+    }
+    .brand-sub {
+        font-size: 0.82rem;
+        color: #C4B5FD;
+        margin-top: 3px;
+        letter-spacing: 0.01em;
+    }
+
+    /* Navegação em pílulas (sem bolinhas de radio) */
+    div[data-testid="stRadio"] > div[role="radiogroup"] {
+        display: flex;
+        gap: 8px;
+        background: rgba(23, 18, 36, 0.9);
+        padding: 5px;
+        border-radius: 999px;
+        border: 1px solid rgba(168, 85, 247, 0.25);
+        margin-bottom: 12px;
+    }
+    div[data-testid="stRadio"] label {
+        flex: 1;
+        justify-content: center;
+        border-radius: 999px !important;
+        padding: 10px 14px !important;
+        margin: 0 !important;
+        cursor: pointer;
+        transition: all 0.2s ease;
+        background: transparent;
+    }
+    div[data-testid="stRadio"] label > div:first-child {
+        display: none !important;
+    }
+    div[data-testid="stRadio"] label[data-checked="true"],
+    div[data-testid="stRadio"] label:has(input:checked) {
+        background: linear-gradient(90deg, #8A05BE, #A855F7) !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 4px 14px rgba(138, 5, 190, 0.45);
+    }
+
+    /* Inputs e Barra de Busca */
+    div[data-testid="stTextInput"] input,
+    div[data-testid="stNumberInput"] input {
+        border-radius: 999px !important;
+        background: rgba(23, 18, 38, 0.95) !important;
+        border: 1px solid rgba(168, 85, 247, 0.35) !important;
+        color: #FFFFFF !important;
+        padding: 12px 18px !important;
+        min-height: 48px !important;
+        font-size: 1rem !important;
+    }
+    div[data-testid="stTextInput"] input:focus {
+        border-color: #34D399 !important;
+        box-shadow: 0 0 0 2px rgba(52, 211, 153, 0.25) !important;
+    }
+
+    /* Cards & Containers */
     div[data-testid="stVerticalBlockBorderWrapper"] {
-        background: linear-gradient(145deg, rgba(30, 22, 48, 0.92), rgba(20, 15, 32, 0.96));
-        border: 1px solid rgba(168, 85, 247, 0.28) !important;
-        border-radius: 16px !important;
-        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+        background: linear-gradient(155deg, rgba(31, 22, 51, 0.92), rgba(18, 13, 30, 0.96));
+        border: 1px solid rgba(168, 85, 247, 0.26) !important;
+        border-radius: 18px !important;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
     }
+
+    /* Expanders (Lojas Online, Irati-PR, Câmera, Cadastro) */
+    details[data-testid="stExpander"] {
+        background: rgba(23, 17, 38, 0.78) !important;
+        border: 1px solid rgba(168, 85, 247, 0.26) !important;
+        border-radius: 14px !important;
+        overflow: hidden;
+    }
+    details[data-testid="stExpander"] summary {
+        font-weight: 600 !important;
+        color: #EDE9FE !important;
+        min-height: 46px !important;
+    }
+
+    /* Botões em pílula >= 48px para polegar no celular */
     .stButton > button, .stLinkButton > a {
         min-height: 48px !important;
         border-radius: 999px !important;
         border: 1px solid rgba(168, 85, 247, 0.45) !important;
-        background: linear-gradient(90deg, rgba(138, 5, 190, 0.28), rgba(168, 85, 247, 0.18)) !important;
+        background: linear-gradient(90deg, rgba(138, 5, 190, 0.30), rgba(168, 85, 247, 0.20)) !important;
         color: #F5F3FF !important;
         font-weight: 600 !important;
         font-size: 0.95rem !important;
@@ -78,7 +177,10 @@ st.markdown(
         background: linear-gradient(90deg, #8A05BE, #A855F7) !important;
         border-color: #C084FC !important;
         color: #FFFFFF !important;
+        transform: translateY(-1px);
     }
+
+    /* Grade 2x2 de Métricas */
     .grid-2x2 {
         display: grid;
         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -86,19 +188,22 @@ st.markdown(
         margin: 10px 0 6px 0;
     }
     .metric-card {
-        background: rgba(138, 5, 190, 0.12);
-        border: 1px solid rgba(168, 85, 247, 0.30);
+        background: linear-gradient(145deg, rgba(138, 5, 190, 0.16), rgba(20, 15, 34, 0.9));
+        border: 1px solid rgba(168, 85, 247, 0.32);
+        border-top: 2px solid #A855F7;
         border-radius: 14px;
         padding: 12px 14px;
     }
     .metric-label {
-        font-size: 0.78rem;
+        font-size: 0.76rem;
         color: #C4B5FD;
         margin-bottom: 3px;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
     }
     .metric-val {
-        font-size: 1.18rem;
-        font-weight: 700;
+        font-size: 1.22rem;
+        font-weight: 800;
         color: #FFFFFF;
         line-height: 1.2;
     }
@@ -108,9 +213,11 @@ st.markdown(
         opacity: 0.85;
         margin-top: 4px;
     }
+
+    /* Selos e Badges */
     .badge-oportunidade {
         display: inline-block;
-        font-size: 0.73rem;
+        font-size: 0.72rem;
         font-weight: 700;
         padding: 2px 9px;
         border-radius: 999px;
@@ -134,7 +241,7 @@ st.markdown(
     }
     .badge-nota {
         display: inline-block;
-        font-size: 0.75rem;
+        font-size: 0.74rem;
         font-weight: 700;
         padding: 2px 8px;
         border-radius: 999px;
@@ -144,13 +251,17 @@ st.markdown(
         margin-right: 6px;
     }
     .dica-ia {
-        background: rgba(138, 5, 190, 0.18);
-        border-left: 4px solid #A855F7;
-        border-radius: 10px;
-        padding: 10px 14px;
+        background: linear-gradient(90deg, rgba(138, 5, 190, 0.22), rgba(52, 211, 153, 0.08));
+        border-left: 4px solid #34D399;
+        border-radius: 12px;
+        padding: 12px 14px;
         margin: 8px 0 12px 0;
         font-size: 0.9rem;
         color: #EDE9FE;
+    }
+    section[data-testid="stSidebar"] {
+        background: #0D0916 !important;
+        border-right: 1px solid rgba(168, 85, 247, 0.22);
     }
     </style>
     """,
@@ -662,7 +773,29 @@ with st.sidebar:
 
 
 # --- CONTEÚDO PRINCIPAL MOBILE-FIRST ---
-st.title("🏷️ Rastreador de Preços")
+st.markdown(
+    """
+    <div class="brand-header">
+        <svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg" style="flex-shrink:0;">
+            <defs>
+                <linearGradient id="mbGrad" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stop-color="#8A05BE"/>
+                    <stop offset="100%" stop-color="#C084FC"/>
+                </linearGradient>
+            </defs>
+            <rect width="48" height="48" rx="14" fill="url(#mbGrad)"/>
+            <path d="M11 16L20 25L26 19L35 28" stroke="#FFFFFF" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M27 29H36V20" stroke="#34D399" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="35" cy="28" r="2.2" fill="#34D399"/>
+        </svg>
+        <div>
+            <div class="brand-title">Mai<span class="brand-dollar">$</span><span class="brand-barato">Barato</span></div>
+            <div class="brand-sub">Comparador inteligente de preços · Online &amp; Irati-PR</div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if not obter_chave_segura("SERPER_API_KEY") or not obter_chave_segura("GEMINI_API_KEY"):
     st.info(
@@ -688,7 +821,7 @@ if aba_atual == "🔍 Buscar":
         placeholder="Ex: kit meias cano curto, Demaquilante Bioré...",
         label_visibility="collapsed",
     )
-    pesquisar = st.button("🔍 Buscar Ao Vivo", use_container_width=True)
+    pesquisar = st.button("🔍 Buscar no Mai$Barato", use_container_width=True)
 
     # Histórico rápido de buscas recentes (1 toque no celular)
     recentes = st.session_state.get("buscas_recentes", [])
@@ -704,34 +837,61 @@ if aba_atual == "🔍 Buscar":
                     st.session_state["busca_aberta_idx"] = None
                     st.rerun()
 
-    # Câmera traseira / galeria (sem câmera frontal do navegador)
-    with st.expander("📷 Buscar pela Câmera Traseira / Foto", expanded=False):
-        st.caption("No celular, toque em **Browse files** e escolha **Câmera** para fotografar com a câmera traseira.")
+    # Câmera traseira / galeria com leitura de código de barras + IA + fallback por palavra-chave
+    with st.expander("📷 Buscar por Foto / Câmera Traseira", expanded=st.session_state.get("expander_foto_aberto", False)):
+        st.caption("Toque em **Browse files** e escolha **Câmera** (traseira) ou **Galeria**. A busca inicia automaticamente.")
         foto_escolhida = st.file_uploader(
             "Tirar foto (Câmera Traseira) ou escolher da galeria",
             type=["jpg", "jpeg", "png", "webp"],
+            key="uploader_foto_produto",
         )
 
         if foto_escolhida is not None:
-            if st.button("📸 Identificar e Buscar Produto", use_container_width=True):
-                img_bytes = foto_escolhida.getvalue()
-                gemini_key = obter_chave_segura("GEMINI_API_KEY")
+            img_bytes = foto_escolhida.getvalue()
+            st.image(img_bytes, width=140)
+            assinatura_foto = f"{foto_escolhida.name}_{len(img_bytes)}"
 
-                with st.spinner("Identificando produto pela foto com IA..."):
-                    id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
+            if st.session_state.get("ultima_foto_processada") != assinatura_foto:
+                st.session_state["ultima_foto_processada"] = assinatura_foto
+                st.session_state["expander_foto_aberto"] = True
 
-                if id_res["sucesso"]:
-                    termo_foto = id_res["nome"]
+                termo_foto = ""
+                if ler_codigo_barras_foto is not None:
+                    codigo = ler_codigo_barras_foto(img_bytes)
+                    if codigo:
+                        termo_foto = codigo
+                        st.toast(f"Código de barras lido: {codigo}")
+
+                if not termo_foto:
+                    gemini_key = obter_chave_segura("GEMINI_API_KEY")
+                    with st.spinner("Identificando produto pela foto..."):
+                        id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
+                    if id_res["sucesso"]:
+                        termo_foto = id_res["nome"]
+                    else:
+                        st.session_state["erro_foto_msg"] = id_res["erro"]
+
+                if termo_foto:
+                    st.session_state["erro_foto_msg"] = ""
                     registrar_busca_recente(termo_foto)
-                    st.toast(f"Identificado: {termo_foto}")
-                    with st.spinner(f"Buscando '{termo_foto}'..."):
+                    with st.spinner(f"Buscando '{termo_foto}' e comparando visualmente..."):
                         res_busca = executar_busca_ao_vivo(termo_foto, imagem_referencia_bytes=img_bytes)
                     res_busca["termo_identificado"] = termo_foto
                     st.session_state["ultima_busca"] = res_busca
                     st.session_state["busca_aberta_idx"] = None
+                    st.session_state["expander_foto_aberto"] = False
                     st.rerun()
-                else:
-                    st.warning(id_res["erro"])
+
+            if st.session_state.get("erro_foto_msg"):
+                st.warning(f"Não foi possível identificar automaticamente ({st.session_state['erro_foto_msg']}).")
+                dica_manual = st.text_input("Digite 1 ou 2 palavras do produto para buscar comparando com sua foto:", key="dica_foto_manual")
+                if st.button("🔎 Buscar com esta foto", use_container_width=True) and dica_manual.strip():
+                    with st.spinner(f"Buscando '{dica_manual}' com comparativo visual da foto..."):
+                        res_busca = executar_busca_ao_vivo(dica_manual.strip(), imagem_referencia_bytes=img_bytes)
+                    res_busca["termo_identificado"] = dica_manual.strip()
+                    st.session_state["ultima_busca"] = res_busca
+                    st.session_state["busca_aberta_idx"] = None
+                    st.rerun()
 
     if pesquisar and termo_busca.strip():
         registrar_busca_recente(termo_busca)
@@ -835,46 +995,48 @@ if aba_atual == "🔍 Buscar":
 
 
 elif aba_atual == "📊 Monitorados":
-    if st.session_state.pop("precisa_atualizar_monitorados", False):
+    agora_ts = time.time()
+    ultimo_auto_ts = st.session_state.get("ultimo_auto_ts", 0)
+    if st.session_state.pop("precisa_atualizar_monitorados", False) and (agora_ts - ultimo_auto_ts > 90):
         prods_auto = listar_produtos()
         if prods_auto:
-            with st.spinner("Atualizando preços e médias automaticamente..."):
-                for prod in prods_auto:
-                    res = checar_e_atualizar_media_seguro(
-                        prod["url"],
-                        nome_produto=prod["nome"],
-                        imagem_referencia_url=prod.get("imagem_url", ""),
-                    )
-                    if res.get("imagem_url") and not prod.get("imagem_url"):
-                        atualizar_imagem_seguro(prod["id"], res["imagem_url"])
-                    for hw in res.get("historico_web", []):
-                        registrar_preco_seguro(
-                            prod["id"],
-                            hw["preco"],
-                            fonte=hw["fonte"],
-                            url_oferta=hw["url"],
-                            coletado_em=hw["data"],
-                        )
-                    ofertas_enc = res.get("ofertas_encontradas", [])
-                    if ofertas_enc:
-                        st.session_state[f"ofertas_ao_vivo_{prod['id']}"] = ofertas_enc
-                        agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        for of in reversed(sorted(ofertas_enc[:5], key=lambda x: x["preco"])):
-                            registrar_preco_seguro(
-                                prod["id"],
-                                of["preco"],
-                                fonte=of["loja"],
-                                url_oferta=of["url"],
-                                coletado_em=agora_lote,
-                            )
-                    elif res["sucesso"]:
-                        registrar_preco_seguro(
-                            prod["id"],
-                            res["preco"],
-                            fonte=prod.get("loja") or res["loja"],
-                            url_oferta=prod["url"],
-                        )
-            st.toast("Preços e médias atualizados!")
+            serper_key_auto = obter_chave_segura("SERPER_API_KEY")
+            with st.spinner("Atualizando preços rapidamente..."):
+                def _atualizar_um(prod):
+                    if checagem_rapida_monitorado is not None:
+                        return prod["id"], checagem_rapida_monitorado(prod["nome"], prod["url"], serper_key_auto)
+                    return prod["id"], checar_e_atualizar_media_seguro(prod["url"], nome_produto=prod["nome"])
+
+                with ThreadPoolExecutor(max_workers=min(6, len(prods_auto))) as ex:
+                    futs = [ex.submit(_atualizar_um, p) for p in prods_auto]
+                    agora_lote = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    for fut in as_completed(futs):
+                        try:
+                            pid_res, res = fut.result()
+                            if res.get("sucesso"):
+                                ofertas_r = res.get("ofertas") or res.get("ofertas_encontradas") or []
+                                if ofertas_r:
+                                    st.session_state[f"ofertas_ao_vivo_{pid_res}"] = ofertas_r
+                                    for of in reversed(sorted(ofertas_r[:4], key=lambda x: x["preco"])):
+                                        registrar_preco_seguro(
+                                            pid_res,
+                                            of["preco"],
+                                            fonte=of["loja"],
+                                            url_oferta=of["url"],
+                                            coletado_em=agora_lote,
+                                        )
+                                else:
+                                    registrar_preco_seguro(
+                                        pid_res,
+                                        res["preco"],
+                                        fonte=res.get("loja", "Ao Vivo"),
+                                        url_oferta=res.get("url", ""),
+                                        coletado_em=agora_lote,
+                                    )
+                        except Exception:
+                            continue
+            st.session_state["ultimo_auto_ts"] = time.time()
+            st.toast("Preços atualizados!")
     # Cadastro rápido por URL direto na tela (sem precisar abrir menu lateral no celular)
     with st.expander("➕ Adicionar Produto por URL", expanded=False):
         with st.form("form_novo_produto_mobile", clear_on_submit=True):
