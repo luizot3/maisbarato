@@ -188,7 +188,7 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
 
     mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "image/jpeg"
     b64 = base64.b64encode(img_bytes).decode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+    headers = {"Content-Type": "application/json", "x-goog-api-key": gemini_key.strip()}
     payload = {
         "contents": [
             {
@@ -204,22 +204,26 @@ def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
             }
         ]
     }
-    try:
-        resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        texto = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
-        )
-        if not texto:
-            return {"sucesso": False, "nome": "", "erro": "Não foi possível identificar o produto na foto."}
-        return {"sucesso": True, "nome": texto[:100], "erro": None}
-    except requests.RequestException as exc:
-        return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
+    for modelo in ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-2.5-flash"):
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=15)
+            if resp.status_code == 404:
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            texto = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if texto:
+                return {"sucesso": True, "nome": texto[:100], "erro": None}
+        except requests.RequestException as exc:
+            return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
+    return {"sucesso": False, "nome": "", "erro": "Nenhum modelo Gemini disponível respondeu (404)."}
 
 
 def salvar_produto_seguro(

@@ -90,9 +90,48 @@ def _detectar_mime_imagem(img_bytes: bytes) -> str:
     return "image/jpeg"
 
 
+GEMINI_MODELOS_ATIVOS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-2.5-flash",
+]
+
+
+def _chamar_gemini_rest(payload: dict, gemini_api_key: str, timeout: int = 15) -> str:
+    """Chama a API do Gemini enviando a chave no cabeçalho x-goog-api-key (obrigatório para chaves AQ.)."""
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": gemini_api_key.strip(),
+    }
+    ultimo_erro = None
+    for modelo in GEMINI_MODELOS_ATIVOS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
+        try:
+            resp = requests.post(url, json=payload, headers=headers, timeout=timeout)
+            if resp.status_code == 404:
+                ultimo_erro = f"Modelo {modelo} indisponível (404)"
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            texto = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+                .strip()
+            )
+            if texto:
+                return texto
+        except requests.RequestException as exc:
+            ultimo_erro = str(exc)
+            continue
+    raise RuntimeError(ultimo_erro or "Nenhum modelo Gemini disponível.")
+
+
 def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
     """
-    Usa Gemini Vision (2.5 Flash) para identificar marca, modelo e nome exato
+    Usa Gemini Vision para identificar marca, modelo e nome exato
     do produto fotografado pela câmera ou galeria.
     """
     if not img_bytes or not gemini_api_key:
@@ -100,7 +139,6 @@ def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
 
     mime_type = _detectar_mime_imagem(img_bytes)
     b64 = base64.b64encode(img_bytes).decode("utf-8")
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key.strip()}"
     payload = {
         "contents": [
             {
@@ -118,31 +156,15 @@ def identificar_produto_por_foto(img_bytes: bytes, gemini_api_key: str) -> Dict:
         ]
     }
     try:
-        resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
-        texto = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
-        )
-        if not texto:
-            return {"sucesso": False, "nome": "", "erro": "Não foi possível identificar o produto na foto."}
+        texto = _chamar_gemini_rest(payload, gemini_api_key, timeout=15)
         return {"sucesso": True, "nome": texto[:100], "erro": None}
-    except requests.RequestException as exc:
+    except Exception as exc:
         return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
 
 
 def gerar_dica_compra_ia(termo: str, gemini_api_key: str) -> str:
-    """
-    Para buscas genéricas, gera uma dica objetiva (1-2 frases) sobre marcas/características
-    mais recomendadas e bem avaliadas no mercado brasileiro.
-    """
     if not termo or not gemini_api_key:
         return ""
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_api_key.strip()}"
     payload = {
         "contents": [
             {
@@ -159,16 +181,7 @@ def gerar_dica_compra_ia(termo: str, gemini_api_key: str) -> str:
         ]
     }
     try:
-        resp = requests.post(url, json=payload, timeout=10)
-        resp.raise_for_status()
-        data = resp.json()
-        return (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-            .strip()
-        )
+        return _chamar_gemini_rest(payload, gemini_api_key, timeout=10)
     except Exception:
         return ""
 
