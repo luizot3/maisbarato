@@ -47,12 +47,40 @@ except ImportError:
 
 load_dotenv()
 
+_LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logo_maisbarato.png")
+_PAGE_ICON = _LOGO_PATH if os.path.exists(_LOGO_PATH) else "📉"
+
 st.set_page_config(
-    page_title="Mai$Barato — Comparador de Preços",
-    page_icon="📉",
+    page_title="Mai$Barato",
+    page_icon=_PAGE_ICON,
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+if os.path.exists(_LOGO_PATH):
+    with open(_LOGO_PATH, "rb") as _f_logo:
+        _logo_b64 = base64.b64encode(_f_logo.read()).decode("utf-8")
+    st.components.v1.html(
+        f"""
+        <script>
+        (function() {{
+            const doc = window.parent.document;
+            const href = "data:image/png;base64,{_logo_b64}";
+            ["apple-touch-icon", "icon"].forEach(rel => {{
+                let link = doc.querySelector(`link[rel="${{rel}}"][data-mb="1"]`);
+                if (!link) {{
+                    link = doc.createElement("link");
+                    link.rel = rel;
+                    link.setAttribute("data-mb", "1");
+                    doc.head.appendChild(link);
+                }}
+                link.href = href;
+            }});
+        }})();
+        </script>
+        """,
+        height=0,
+    )
 
 @st.cache_resource
 def _inicializar_banco_uma_vez():
