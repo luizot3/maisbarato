@@ -28,11 +28,31 @@ HEADERS = {
 
 TIMEOUT = 10
 
-_HTTP_SESSION = requests.Session()
-_HTTP_SESSION.headers.update(HEADERS)
-_ADAPTER = HTTPAdapter(pool_connections=20, pool_maxsize=20)
-_HTTP_SESSION.mount("http://", _ADAPTER)
-_HTTP_SESSION.mount("https://", _ADAPTER)
+import threading as _threading
+
+_THREAD_LOCAL = _threading.local()
+
+
+class _ThreadSafeSessionProxy:
+    def _get(self) -> requests.Session:
+        sess = getattr(_THREAD_LOCAL, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(HEADERS)
+            adapter = HTTPAdapter(pool_connections=10, pool_maxsize=10)
+            sess.mount("http://", adapter)
+            sess.mount("https://", adapter)
+            _THREAD_LOCAL.session = sess
+        return sess
+
+    def get(self, *args, **kwargs):
+        return self._get().get(*args, **kwargs)
+
+    def post(self, *args, **kwargs):
+        return self._get().post(*args, **kwargs)
+
+
+_HTTP_SESSION = _ThreadSafeSessionProxy()
 
 
 LOJAS_FISICAS_IRATI_PR = {
@@ -1271,7 +1291,7 @@ def buscar_sugestoes_personalizadas(
     gemini_api_key: str = "",
 ) -> List[Dict]:
     """
-    Gera rapidamente (<= 4s) pelo menos 10 sugestões de produtos NOVOS e DIFERENTES
+    Gera rapidamente (<= 8s) pelo menos 10 sugestões de produtos NOVOS e DIFERENTES
     dos itens já monitorados, relacionados ao perfil do usuário e em promoção.
     """
     if not nomes_monitorados or not serper_api_key:
@@ -1290,20 +1310,31 @@ def buscar_sugestoes_personalizadas(
             "Responda APENAS com os 6 termos, um por linha, sem numeração."
         )
         try:
-            resp_txt = _chamar_gemini_rest(
-                {"contents": [{"parts": [{"text": prompt}]}]},
-                gemini_api_key,
-                timeout=6,
+            url_gem = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+            resp_gem = requests.post(
+                url_gem,
+                json={"contents": [{"parts": [{"text": prompt}]}]},
+                headers={"Content-Type": "application/json", "x-goog-api-key": gemini_api_key.strip()},
+                timeout=4,
             )
-            candidatos = [
-                re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
-                for l in resp_txt.splitlines()
-                if len(l.strip()) >= 4
-            ]
-            termos_busca = [
-                c for c in candidatos
-                if not _eh_mesmo_produto_ou_monitorado(c, conjuntos_monitorados)
-            ][:6]
+            if resp_gem.status_code == 200:
+                resp_txt = (
+                    resp_gem.json()
+                    .get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                    .strip()
+                )
+                candidatos = [
+                    re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
+                    for l in resp_txt.splitlines()
+                    if len(l.strip()) >= 4
+                ]
+                termos_busca = [
+                    c for c in candidatos
+                    if not _eh_mesmo_produto_ou_monitorado(c, conjuntos_monitorados)
+                ][:6]
         except Exception:
             termos_busca = []
 
@@ -1315,25 +1346,31 @@ def buscar_sugestoes_personalizadas(
                 break
 
     ofertas_por_termo: List[Tuple[str, List[Dict]]] = []
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    ex = ThreadPoolExecutor(max_workers=6)
+    try:
         futs = {
             ex.submit(_buscar_via_serper_shopping, t, serper_api_key, 20, 5): t
             for t in termos_busca[:6]
         }
-        for fut in as_completed(futs):
-            termo_orig = futs[fut]
-            try:
-                ofertas = fut.result()
-                if ofertas:
-                    ofertas_por_termo.append((termo_orig, ofertas))
-            except Exception:
-                continue
+        try:
+            for fut in as_completed(futs, timeout=6):
+                termo_orig = futs[fut]
+                try:
+                    ofertas = fut.result(timeout=1)
+                    if ofertas:
+                        ofertas_por_termo.append((termo_orig, ofertas))
+                except Exception:
+                    continue
+        except TimeoutError:
+            pass
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
     sugestoes: List[Dict] = []
     conjuntos_ja_sugeridos: List[set] = []
 
     # Seleciona em rodadas (round-robin) entre os termos para garantir variedade máxima e >= 10 itens
-    for rodada in range(4):
+    for _rodada in range(4):
         for termo_orig, ofertas in ofertas_por_termo:
             ofertas_ord = sorted(ofertas, key=lambda x: x["preco"])
             precos = [o["preco"] for o in ofertas_ord]
