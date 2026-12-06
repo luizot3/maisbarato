@@ -99,10 +99,9 @@ def _detectar_mime_imagem(img_bytes: bytes) -> str:
 
 
 GEMINI_MODELOS_ATIVOS = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
     "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
 ]
 
 
@@ -842,11 +841,11 @@ def buscar_preco_url(
     }
 
 
-def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 40) -> List[Dict]:
+def _buscar_via_serper_shopping(termo: str, api_key: str, max_resultados: int = 40, timeout: int = TIMEOUT) -> List[Dict]:
     url = "https://google.serper.dev/shopping"
     payload = {"q": termo, "gl": "br", "hl": "pt-br", "num": max_resultados}
     headers = {"X-API-KEY": api_key.strip(), "Content-Type": "application/json"}
-    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=TIMEOUT)
+    resp = _HTTP_SESSION.post(url, json=payload, headers=headers, timeout=timeout)
     resp.raise_for_status()
     data = resp.json()
 
@@ -1272,86 +1271,91 @@ def buscar_sugestoes_personalizadas(
     gemini_api_key: str = "",
 ) -> List[Dict]:
     """
-    Gera pelo menos 10 sugestões dinâmicas de produtos NOVOS e DIFERENTES
+    Gera rapidamente (<= 4s) pelo menos 10 sugestões de produtos NOVOS e DIFERENTES
     dos itens já monitorados, relacionados ao perfil do usuário e em promoção.
     """
     if not nomes_monitorados or not serper_api_key:
         return []
 
     conjuntos_monitorados = [set(_normalizar_tokens(n)) for n in nomes_monitorados if n.strip()]
-    termos_sugeridos: List[str] = []
+    termos_busca: List[str] = []
 
     if gemini_api_key:
-        lista_str = "; ".join(nomes_monitorados[:10])
+        lista_str = "; ".join(nomes_monitorados[:8])
         prompt = (
-            f"O usuário já monitora estes produtos: ({lista_str}).\n"
-            "Sugira EXATAMENTE 15 produtos NOVOS, DIFERENTES e bem avaliados vendidos no Brasil "
-            "(com marca e linha/modelo) que sejam complementares, da mesma categoria ou úteis para esse perfil "
-            "e que costumam ter boas promoções.\n"
-            "REGRA OBRIGATÓRIA: NÃO repita nem sugira variações de tamanho/cor dos produtos que o usuário já monitora.\n"
-            "Responda APENAS com os 15 nomes curtos dos produtos, um por linha, sem numeração e sem explicações."
+            f"O usuário monitora: ({lista_str}).\n"
+            "Liste 6 termos curtos de busca (2 a 4 palavras cada) para encontrar produtos NOVOS, "
+            "DIFERENTES e complementares ou concorrentes em promoção no Brasil.\n"
+            "NÃO repita os nomes dos produtos monitorados.\n"
+            "Responda APENAS com os 6 termos, um por linha, sem numeração."
         )
         try:
-            resp_txt = _chamar_gemini_sdk_texto_ou_imagem(prompt, gemini_api_key)
-            if not resp_txt:
-                resp_txt = _chamar_gemini_rest(
-                    {"contents": [{"parts": [{"text": prompt}]}]},
-                    gemini_api_key,
-                    timeout=18,
-                )
+            resp_txt = _chamar_gemini_rest(
+                {"contents": [{"parts": [{"text": prompt}]}]},
+                gemini_api_key,
+                timeout=6,
+            )
             candidatos = [
                 re.sub(r"^[\d\-\*•.\)\s]+", "", l).strip()
                 for l in resp_txt.splitlines()
-                if len(l.strip()) >= 5
+                if len(l.strip()) >= 4
             ]
-            termos_sugeridos = [
+            termos_busca = [
                 c for c in candidatos
                 if not _eh_mesmo_produto_ou_monitorado(c, conjuntos_monitorados)
-            ][:15]
+            ][:6]
         except Exception:
-            termos_sugeridos = []
+            termos_busca = []
 
-    # Completa com termos novos de fallback se tiver menos de 14 termos
-    if len(termos_sugeridos) < 14:
+    if len(termos_busca) < 6:
         for t_fb in _gerar_termos_fallback_novos(nomes_monitorados):
-            if not _eh_mesmo_produto_ou_monitorado(t_fb, conjuntos_monitorados) and t_fb not in termos_sugeridos:
-                termos_sugeridos.append(t_fb)
-            if len(termos_sugeridos) >= 15:
+            if not _eh_mesmo_produto_ou_monitorado(t_fb, conjuntos_monitorados) and t_fb not in termos_busca:
+                termos_busca.append(t_fb)
+            if len(termos_busca) >= 6:
                 break
+
+    ofertas_por_termo: List[Tuple[str, List[Dict]]] = []
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {
+            ex.submit(_buscar_via_serper_shopping, t, serper_api_key, 20, 5): t
+            for t in termos_busca[:6]
+        }
+        for fut in as_completed(futs):
+            termo_orig = futs[fut]
+            try:
+                ofertas = fut.result()
+                if ofertas:
+                    ofertas_por_termo.append((termo_orig, ofertas))
+            except Exception:
+                continue
 
     sugestoes: List[Dict] = []
     conjuntos_ja_sugeridos: List[set] = []
 
-    def _buscar_candidatos_termo(termo_busca: str) -> Tuple[str, List[Dict]]:
-        return termo_busca, _buscar_via_serper_shopping(termo_busca, serper_api_key, 8)
+    # Seleciona em rodadas (round-robin) entre os termos para garantir variedade máxima e >= 10 itens
+    for rodada in range(4):
+        for termo_orig, ofertas in ofertas_por_termo:
+            ofertas_ord = sorted(ofertas, key=lambda x: x["preco"])
+            precos = [o["preco"] for o in ofertas_ord]
+            media_atual = round(sum(precos) / len(precos), 2) if precos else 0.0
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        futs = [ex.submit(_buscar_candidatos_termo, t) for t in termos_sugeridos[:15]]
-        for fut in as_completed(futs):
-            try:
-                termo_orig, ofertas = fut.result()
-                if not ofertas:
+            escolhido = None
+            for of in ofertas_ord:
+                titulo = of.get("titulo", "")
+                if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_monitorados):
                     continue
-                ofertas.sort(key=lambda x: x["preco"])
-
-                # Escolhe o item mais barato que NÃO seja monitorado e NÃO seja repetido
-                escolhido = None
-                for of in ofertas:
-                    titulo = of.get("titulo", "")
-                    if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_monitorados):
-                        continue
-                    if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_ja_sugeridos):
-                        continue
-                    escolhido = of
-                    break
-
-                if not escolhido:
+                if _eh_mesmo_produto_ou_monitorado(titulo, conjuntos_ja_sugeridos):
                     continue
+                escolhido = of
+                break
 
+            if escolhido:
                 conjuntos_ja_sugeridos.append(set(_normalizar_tokens(escolhido["titulo"])))
-                precos = [o["preco"] for o in ofertas]
-                media_atual = round(sum(precos) / len(precos), 2)
-                desconto_pct = round(((escolhido["preco"] - media_atual) / media_atual) * 100, 1) if media_atual > 0 else 0.0
+                desconto_pct = (
+                    round(((escolhido["preco"] - media_atual) / media_atual) * 100, 1)
+                    if media_atual > 0
+                    else 0.0
+                )
                 sugestoes.append(
                     {
                         "nome": escolhido["titulo"],
@@ -1364,11 +1368,13 @@ def buscar_sugestoes_personalizadas(
                         "imagem_url": escolhido.get("imagem_url", ""),
                         "nota": escolhido.get("nota"),
                         "avaliacoes": escolhido.get("avaliacoes", 0),
-                        "ofertas": ofertas[:5],
+                        "ofertas": ofertas_ord[:5],
                     }
                 )
-            except Exception:
-                continue
+            if len(sugestoes) >= 12:
+                break
+        if len(sugestoes) >= 12:
+            break
 
     sugestoes.sort(key=lambda x: x["desconto_pct"])
     return sugestoes[:12]

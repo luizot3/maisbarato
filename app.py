@@ -1047,23 +1047,28 @@ elif aba_atual == "🔥 Sugestões":
         st.info("Adicione pelo menos 1 produto em **📊 Monitorados** para receber sugestões personalizadas de promoções.")
     else:
         st.markdown("#### ✨ Produtos Recomendados em Promoção para Você")
-        assinatura_mon = ("v2_10sug", tuple(p["id"] for p in produtos_mon))
+        assinatura_mon = ("v3_fast", tuple(p["id"] for p in produtos_mon))
 
-        col_rf, _ = st.columns([2, 1])
         atualizar_sug = st.button("🔄 Buscar Novas Promoções Baseadas nos Monitorados", use_container_width=True)
 
         if atualizar_sug or st.session_state.get("sugestoes_assinatura") != assinatura_mon:
             serper_key = obter_chave_segura("SERPER_API_KEY")
             gemini_key = obter_chave_segura("GEMINI_API_KEY")
-            if buscar_sugestoes_personalizadas is not None:
-                with st.spinner("Analisando seus monitorados e buscando promoções na web..."):
-                    lista_sug = buscar_sugestoes_personalizadas(
-                        [p["nome"] for p in produtos_mon],
-                        serper_api_key=serper_key,
-                        gemini_api_key=gemini_key,
-                    )
-                st.session_state["sugestoes_lista"] = lista_sug
-                st.session_state["sugestoes_assinatura"] = assinatura_mon
+            if not serper_key:
+                st.warning("Configure a chave SERPER_API_KEY nos Secrets para buscar promoções.")
+            elif buscar_sugestoes_personalizadas is not None:
+                try:
+                    with st.spinner("Buscando ofertas novas para você..."):
+                        lista_sug = buscar_sugestoes_personalizadas(
+                            [p["nome"] for p in produtos_mon],
+                            serper_api_key=serper_key,
+                            gemini_api_key=gemini_key,
+                        )
+                    st.session_state["sugestoes_lista"] = lista_sug
+                    if lista_sug:
+                        st.session_state["sugestoes_assinatura"] = assinatura_mon
+                except Exception as exc:
+                    st.error(f"Erro ao carregar sugestões: {exc}")
 
         sugestoes = st.session_state.get("sugestoes_lista", [])
         if not sugestoes:
