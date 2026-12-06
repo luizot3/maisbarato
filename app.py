@@ -1,9 +1,12 @@
+import base64
 import html
 import inspect
+import os
 from datetime import datetime
 
 import requests
 import streamlit as st
+from dotenv import load_dotenv
 
 import database
 from database import (
@@ -28,6 +31,9 @@ except ImportError:
     identificar_produto_por_foto = None
     gerar_dica_compra_ia = None
 
+# Carrega variáveis de ambiente do arquivo .env (execução local)
+load_dotenv()
+
 st.set_page_config(
     page_title="Rastreador de Preços",
     page_icon="🏷️",
@@ -36,10 +42,7 @@ st.set_page_config(
 
 init_db()
 
-# Chaves padrão embutidas para uso pessoal
-DEFAULT_SERPER_API_KEY = "755df44dd8a6ae6ecd2a345b53c9ac77cd9915c6"
-DEFAULT_GEMINI_API_KEY = "AQ.Ab8RN6LI71fkqWISAcOZ-7IPQqmka75pveGfWsp81HPssVgE4A"
-
+# Visual escuro estilizado inspirado no app do Nubank
 st.markdown(
     """
     <style>
@@ -161,11 +164,62 @@ def formatar_data_curta(data_str: str) -> str:
     return str(data_str)
 
 
-def obter_secret(nome: str, padrao: str = "") -> str:
+def obter_chave_segura(nome: str) -> str:
+    """
+    Lê chaves de API exclusivamente de variáveis de ambiente (.env) ou
+    Streamlit Secrets (nunca hardcoded no código-fonte).
+    """
+    val_env = os.getenv(nome, "").strip()
+    if val_env:
+        return val_env
     try:
-        return st.secrets.get(nome, padrao) or padrao
+        return str(st.secrets.get(nome, "")).strip()
     except Exception:
-        return padrao
+        return ""
+
+
+def reconhecer_foto_seguro(img_bytes: bytes, gemini_key: str) -> dict:
+    """Identifica produto pela foto usando scraper.py ou fallback direto no app.py."""
+    if identificar_produto_por_foto is not None:
+        return identificar_produto_por_foto(img_bytes, gemini_key)
+
+    if not gemini_key:
+        return {"sucesso": False, "nome": "", "erro": "Configure GEMINI_API_KEY nos Secrets ou no .env."}
+
+    mime = "image/png" if img_bytes.startswith(b"\x89PNG") else "image/jpeg"
+    b64 = base64.b64encode(img_bytes).decode("utf-8")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gemini_key}"
+    payload = {
+        "contents": [
+            {
+                "parts": [
+                    {
+                        "text": (
+                            "Identifique o produto principal desta foto (marca, modelo e tamanho/capacidade se visível) "
+                            "para pesquisar o preço. Responda APENAS com o nome curto do produto."
+                        )
+                    },
+                    {"inline_data": {"mime_type": mime, "data": b64}},
+                ]
+            }
+        ]
+    }
+    try:
+        resp = requests.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+        data = resp.json()
+        texto = (
+            data.get("candidates", [{}])[0]
+            .get("content", {})
+            .get("parts", [{}])[0]
+            .get("text", "")
+            .strip()
+        )
+        if not texto:
+            return {"sucesso": False, "nome": "", "erro": "Não foi possível identificar o produto na foto."}
+        return {"sucesso": True, "nome": texto[:100], "erro": None}
+    except requests.RequestException as exc:
+        return {"sucesso": False, "nome": "", "erro": f"Erro ao analisar imagem: {exc}"}
 
 
 def salvar_produto_seguro(
@@ -209,7 +263,7 @@ def checar_e_atualizar_media_seguro(
     nome_produto: str = "",
     imagem_referencia_url: str = "",
 ) -> dict:
-    serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
+    serper_key = obter_chave_segura("SERPER_API_KEY")
     sig = inspect.signature(buscar_preco_url)
     kwargs = {}
     if "nome_produto" in sig.parameters:
@@ -241,7 +295,7 @@ def checar_e_atualizar_media_seguro(
         res["ofertas_encontradas"] = ofertas
 
     hist_web = []
-    if buscar_historico_web and nome_produto:
+    if buscar_historico_web and nome_produto and serper_key:
         hist_web = buscar_historico_web(nome_produto, serper_api_key=serper_key)
     res["historico_web"] = hist_web
     return res
@@ -252,9 +306,9 @@ def executar_busca_ao_vivo(
     imagem_referencia_url: str = "",
     imagem_referencia_bytes: bytes = None,
 ) -> dict:
-    serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
-    serpapi_key = obter_secret("SERPAPI_KEY")
-    gemini_key = obter_secret("GEMINI_API_KEY", DEFAULT_GEMINI_API_KEY)
+    serper_key = obter_chave_segura("SERPER_API_KEY")
+    serpapi_key = obter_chave_segura("SERPAPI_KEY")
+    gemini_key = obter_chave_segura("GEMINI_API_KEY")
 
     sig = inspect.signature(buscar_precos_web)
     if "serper_api_key" in sig.parameters:
@@ -271,6 +325,16 @@ def executar_busca_ao_vivo(
             if res.get("sucesso") and res.get("generica") and gerar_dica_compra_ia and gemini_key:
                 res["dica_ia"] = gerar_dica_compra_ia(termo, gemini_key)
             return res
+
+    if not serper_key:
+        return {
+            "sucesso": False,
+            "resultados": [],
+            "grupos": [],
+            "fontes_ativas": [],
+            "generica": False,
+            "erro": "Chave SERPER_API_KEY não configurada. Adicione em Settings > Secrets ou no .env.",
+        }
 
     try:
         resp = requests.post(
@@ -599,6 +663,12 @@ with st.sidebar:
 # --- CONTEÚDO PRINCIPAL ---
 st.title("🏷️ Rastreador de Preços")
 
+if not obter_chave_segura("SERPER_API_KEY") or not obter_chave_segura("GEMINI_API_KEY"):
+    st.info(
+        "🔐 Configure suas chaves **SERPER_API_KEY** e **GEMINI_API_KEY** em "
+        "**Settings > Secrets** no Streamlit Cloud (ou no arquivo `.env` local) — nunca direto no código."
+    )
+
 tab_painel, tab_busca = st.tabs(["📊 Produtos Monitorados", "🔍 Busca ao Vivo"])
 
 with tab_painel:
@@ -721,10 +791,10 @@ with tab_busca:
         if foto_escolhida is not None:
             if st.button("📸 Identificar e Buscar Produto da Foto", use_container_width=True):
                 img_bytes = foto_escolhida.getvalue()
-                gemini_key = obter_secret("GEMINI_API_KEY", DEFAULT_GEMINI_API_KEY)
+                gemini_key = obter_chave_segura("GEMINI_API_KEY")
 
                 with st.spinner("Identificando produto pela foto com IA..."):
-                    id_res = identificar_produto_por_foto(img_bytes, gemini_key) if identificar_produto_por_foto else {"sucesso": False, "nome": "", "erro": "Módulo indisponível."}
+                    id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
 
                 if id_res["sucesso"]:
                     termo_foto = id_res["nome"]
@@ -819,7 +889,7 @@ with tab_busca:
                                     url_oferta=of["url"],
                                 )
                             if buscar_historico_web:
-                                serper_key = obter_secret("SERPER_API_KEY", DEFAULT_SERPER_API_KEY)
+                                serper_key = obter_chave_segura("SERPER_API_KEY")
                                 for hw in buscar_historico_web(grupo["nome"], serper_api_key=serper_key):
                                     registrar_preco_seguro(
                                         pid,
