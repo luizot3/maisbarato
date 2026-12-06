@@ -10,7 +10,13 @@ from io import BytesIO
 import requests
 import streamlit as st
 from dotenv import load_dotenv
-from PIL import Image
+from PIL import Image, ImageOps
+
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+except ImportError:
+    pass
 
 import database
 from database import (
@@ -100,37 +106,36 @@ st.markdown(
         letter-spacing: 0.01em;
     }
 
-    /* Navegação em pílulas (sem bolinhas de radio) */
-    div[data-testid="stRadio"] > div[role="radiogroup"] {
-        display: flex;
-        gap: 6px;
+    /* Barra de navegação fixa em 1 linha no celular e desktop */
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) {
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        gap: 6px !important;
         background: rgba(18, 32, 59, 0.92);
         padding: 5px;
         border-radius: 999px;
         border: 1px solid rgba(61, 82, 160, 0.45);
         margin-bottom: 14px;
     }
-    div[data-testid="stRadio"] label {
-        flex: 1;
-        justify-content: center;
-        border-radius: 999px !important;
-        padding: 10px 8px !important;
-        margin: 0 !important;
-        cursor: pointer;
-        transition: all 0.2s ease;
-        background: transparent;
-        font-size: 0.9rem !important;
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) > div[data-testid="column"] {
+        flex: 1 1 0 !important;
+        min-width: 0 !important;
+        width: 33.33% !important;
     }
-    div[data-baseweb="radio"] > div:first-child,
-    div[data-testid="stRadio"] label > div:first-child,
-    div[data-testid="stRadio"] input[type="radio"] {
-        display: none !important;
+    div[data-testid="stHorizontalBlock"]:has(.nav-pill-marker) button {
+        min-height: 42px !important;
+        padding: 6px 4px !important;
+        font-size: 0.80rem !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
     }
-    div[data-testid="stRadio"] label[data-checked="true"],
-    div[data-testid="stRadio"] label:has(input:checked) {
+    .nav-ativo button {
         background: linear-gradient(90deg, #3D52A0, #4F68C4) !important;
+        border-color: #D2DE5A !important;
         color: #FFFFFF !important;
-        box-shadow: 0 4px 14px rgba(61, 82, 160, 0.45);
+        box-shadow: 0 4px 12px rgba(61, 82, 160, 0.45);
     }
 
     /* Inputs e Barra de Busca */
@@ -302,13 +307,28 @@ def obter_chave_segura(nome: str) -> str:
         return ""
 
 
+def processar_imagem_upload(arquivo_uploaded):
+    """
+    Padroniza imagens da câmera/galeria:
+    - Corrige rotação EXIF
+    - Converte para RGB 8-bit
+    - Redimensiona para no máximo 1024x1024
+    - Comprime em JPEG (qualidade 85) para evitar estouro de RAM e limite de API
+    """
+    img = Image.open(arquivo_uploaded)
+    img = ImageOps.exif_transpose(img)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    img.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+    buffer = BytesIO()
+    img.save(buffer, format="JPEG", quality=85, optimize=True)
+    return img, buffer.getvalue()
+
+
 def _reduzir_imagem_ia(img_bytes: bytes) -> bytes:
     try:
-        img = Image.open(BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((600, 600), Image.Resampling.BILINEAR)
-        buf = BytesIO()
-        img.save(buf, format="JPEG", quality=75, optimize=True)
-        return buf.getvalue()
+        _, otimizados = processar_imagem_upload(BytesIO(img_bytes))
+        return otimizados
     except Exception:
         return img_bytes
 
@@ -668,12 +688,30 @@ st.markdown(
 if not obter_chave_segura("SERPER_API_KEY") or not obter_chave_segura("GEMINI_API_KEY"):
     st.info("🔐 Configure **SERPER_API_KEY** e **GEMINI_API_KEY** em **Settings > Secrets** no Streamlit Cloud (ou no `.env`).")
 
-aba_atual = st.radio(
-    "Navegação",
-    ["🔍 Buscar", "📊 Monitorados", "🔥 Sugestões"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
+if "aba_atual" not in st.session_state:
+    st.session_state["aba_atual"] = "🔍 Buscar"
+
+c_n1, c_n2, c_n3 = st.columns(3)
+with c_n1:
+    st.markdown(f"<span class='nav-pill-marker'></span><div class='{'nav-ativo' if st.session_state['aba_atual'] == '🔍 Buscar' else ''}'>", unsafe_allow_html=True)
+    if st.button("🔍 Buscar", key="nav_buscar", use_container_width=True):
+        st.session_state["aba_atual"] = "🔍 Buscar"
+        st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+with c_n2:
+    st.markdown(f"<div class='{'nav-ativo' if st.session_state['aba_atual'] == '📊 Monitorados' else ''}'>", unsafe_allow_html=True)
+    if st.button("📊 Monitorados", key="nav_mon", use_container_width=True):
+        st.session_state["aba_atual"] = "📊 Monitorados"
+        st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+with c_n3:
+    st.markdown(f"<div class='{'nav-ativo' if st.session_state['aba_atual'] == '🔥 Sugestões' else ''}'>", unsafe_allow_html=True)
+    if st.button("🔥 Sugestões", key="nav_sug", use_container_width=True):
+        st.session_state["aba_atual"] = "🔥 Sugestões"
+        st.rerun()
+    st.markdown("</div>", unsafe_allow_html=True)
+
+aba_atual = st.session_state["aba_atual"]
 
 if aba_atual != st.session_state.get("aba_anterior"):
     st.session_state["aba_anterior"] = aba_atual
@@ -703,32 +741,34 @@ if aba_atual == "🔍 Buscar":
                     st.session_state["busca_aberta_idx"] = None
                     st.rerun()
 
-    # Busca por foto reformulada (suporta galeria/câmera + fallback direto por URL de imagem)
-    with st.expander("📷 Buscar por Foto (Galeria, Câmera ou Link)", expanded=False):
+    # Busca por foto padronizada (EXIF + RGB + 1024px + HEIC + st.camera_input nativo + session_state)
+    with st.expander("📷 Buscar por Foto (Câmera ou Galeria)", expanded=bool(st.session_state.get("foto_bytes_otimizados"))):
+        foto_cam = st.camera_input("Tirar foto agora (não fecha a aba no celular)", key="cam_nativa_v3")
         foto_up = st.file_uploader(
-            "Envie uma foto da galeria ou tire com a câmera",
-            type=["jpg", "jpeg", "png", "webp"],
-            key="uploader_foto_v2",
+            "Ou enviar foto da galeria (JPG, PNG, WEBP, HEIC)",
+            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
+            key="uploader_foto_v3",
         )
-        url_img_direta = st.text_input(
-            "Ou cole o link (URL) de uma imagem do produto:",
-            placeholder="https://...",
-            key="url_foto_direta",
-        )
+        arquivo_foto = foto_cam or foto_up
 
-        if foto_up is not None:
-            img_bytes = foto_up.getvalue()
-            if not img_bytes:
-                st.warning("O navegador do celular enviou um arquivo vazio. Tente selecionar uma foto salva na Galeria.")
-            else:
-                c_prev, c_act = st.columns([1, 3])
-                with c_prev:
-                    st.image(img_bytes, width=84)
-                with c_act:
-                    if st.button("✨ Identificar Foto e Buscar", key="btn_foto_up_v2", use_container_width=True):
+        if arquivo_foto is not None:
+            try:
+                _, bytes_otimizados = processar_imagem_upload(arquivo_foto)
+                st.session_state["foto_bytes_otimizados"] = bytes_otimizados
+            except Exception as exc:
+                st.error(f"Detalhes do erro ao processar a imagem: {exc}")
+
+        bytes_salvos = st.session_state.get("foto_bytes_otimizados")
+        if bytes_salvos:
+            c_prev, c_act = st.columns([1, 3])
+            with c_prev:
+                st.image(bytes_salvos, width=88)
+            with c_act:
+                if st.button("✨ Identificar Foto e Buscar", key="btn_foto_up_v3", use_container_width=True):
+                    try:
                         gemini_key = obter_chave_segura("GEMINI_API_KEY")
                         with st.spinner("Identificando produto na foto..."):
-                            id_res = reconhecer_foto_seguro(img_bytes, gemini_key)
+                            id_res = reconhecer_foto_seguro(bytes_salvos, gemini_key)
                         if id_res["sucesso"]:
                             termo_foto = id_res["nome"]
                             registrar_busca_recente(termo_foto)
@@ -737,30 +777,15 @@ if aba_atual == "🔍 Buscar":
                             res_busca["termo_identificado"] = termo_foto
                             st.session_state["ultima_busca"] = res_busca
                             st.session_state["busca_aberta_idx"] = None
+                            st.session_state["foto_bytes_otimizados"] = None
                             st.rerun()
                         else:
-                            st.warning(id_res["erro"])
-
-        elif url_img_direta.strip().startswith(("http://", "https://")):
-            if st.button("✨ Identificar Link da Imagem e Buscar", key="btn_foto_url_v2", use_container_width=True):
-                try:
-                    r_img = requests.get(url_img_direta.strip(), timeout=8)
-                    r_img.raise_for_status()
-                    gemini_key = obter_chave_segura("GEMINI_API_KEY")
-                    with st.spinner("Identificando produto..."):
-                        id_res = reconhecer_foto_seguro(r_img.content, gemini_key)
-                    if id_res["sucesso"]:
-                        termo_foto = id_res["nome"]
-                        registrar_busca_recente(termo_foto)
-                        res_busca = executar_busca_ao_vivo(termo_foto)
-                        res_busca["termo_identificado"] = termo_foto
-                        st.session_state["ultima_busca"] = res_busca
-                        st.session_state["busca_aberta_idx"] = None
-                        st.rerun()
-                    else:
-                        st.warning(id_res["erro"])
-                except Exception as exc:
-                    st.warning(f"Não foi possível baixar a imagem do link: {exc}")
+                            st.error(f"Detalhes do erro: {id_res['erro']}")
+                    except Exception as exc:
+                        st.error(f"Detalhes do erro na busca por foto: {exc}")
+                if st.button("Limpar foto", key="btn_limpar_foto", use_container_width=True):
+                    st.session_state["foto_bytes_otimizados"] = None
+                    st.rerun()
 
     if pesquisar and termo_busca.strip():
         registrar_busca_recente(termo_busca)
@@ -988,34 +1013,7 @@ elif aba_atual == "🔥 Sugestões":
     if not produtos_mon:
         st.info("Adicione pelo menos 1 produto em **📊 Monitorados** para receber sugestões personalizadas de promoções.")
     else:
-        # 1. Monitorados que estão no menor preço histórico ou em queda
-        em_alta_oportunidade = []
-        for p in produtos_mon:
-            stats = calcular_estatisticas(p["id"])
-            atual = stats.get("preco_atual")
-            minimo = stats.get("preco_minimo")
-            media = stats.get("media_historica")
-            if atual is not None and media:
-                diff = ((atual - media) / media) * 100
-                if (minimo is not None and atual <= minimo) or diff <= -5.0:
-                    em_alta_oportunidade.append((p, stats, diff))
-
-        if em_alta_oportunidade:
-            st.markdown("#### 🎯 Seus Monitorados em Promoção Agora")
-            for p, stats, diff in em_alta_oportunidade:
-                badge = "<span class='badge-oportunidade badge-bom'>🔥 Menor preço histórico</span>" if stats["preco_atual"] <= stats["preco_minimo"] else f"<span class='badge-oportunidade badge-bom'>{diff:+.1f}% vs média</span>"
-                with st.container(border=True):
-                    render_cabecalho_produto(
-                        p["nome"],
-                        f"Agora: {formatar_brl(stats['preco_atual'])} (Média: {formatar_brl(stats['media_historica'])})",
-                        p.get("imagem_url", ""),
-                        tamanho=54,
-                        badge_html=badge,
-                    )
-                    st.link_button("🔗 Aproveitar Oferta", p["url"], use_container_width=True)
-
-        # 2. Sugestões dinâmicas de novos produtos similares em promoção
-        st.markdown("#### ✨ Novos Produtos Recomendados em Oferta")
+        st.markdown("#### ✨ Produtos Recomendados em Promoção para Você")
         assinatura_mon = tuple(p["id"] for p in produtos_mon)
 
         col_rf, _ = st.columns([2, 1])
